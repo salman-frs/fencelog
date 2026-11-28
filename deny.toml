@@ -1,5 +1,6 @@
 [graph]
 exclude-dev = true
+exclude = ["fencelog-bench"]
 
 [advisories]
 ignore = []
