@@ -1,0 +1,169 @@
+//! Measures append latency, throughput and store requests of one writer at each concurrency
+//! level, and prints a Markdown table.
+
+mod counting;
+
+use std::error::Error;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use clap::Parser;
+use fencelog::{Log, Options, WriterConfig};
+use futures::future::join_all;
+use object_store::path::Path;
+use object_store::{ObjectStore, parse_url_opts};
+use url::Url;
+
+use crate::counting::{CountingStore, Requests};
+
+#[derive(Parser)]
+struct Args {
+    /// Store URL, such as `s3://bucket/prefix`, configured from the `AWS_*`, `GOOGLE_*` or
+    /// `AZURE_*` variables.
+    #[arg(long, env = "FENCELOG_STORE_URL", default_value = "memory:///")]
+    store: Url,
+    /// Comma-separated numbers of appends in flight. Each level writes a new log.
+    #[arg(long, value_delimiter = ',', default_value = "1,16,256")]
+    concurrency: Vec<NonZeroUsize>,
+    #[arg(long, default_value_t = 1024)]
+    record_bytes: usize,
+    /// Duration of each level.
+    #[arg(long, default_value = "10")]
+    seconds: NonZeroU64,
+    #[arg(long, default_value_t = 10)]
+    max_batch_delay_ms: u64,
+    #[arg(long, default_value_t = 1 << 20)]
+    max_batch_bytes: usize,
+}
+
+struct Measurement {
+    concurrency: usize,
+    elapsed: Duration,
+    sorted_latencies: Vec<Duration>,
+    requests: Requests,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
+    let (store, root) = connect(&args.store)?;
+    let store = Arc::new(CountingStore::new(store));
+    let options = Options {
+        writer: WriterConfig {
+            max_batch_delay: Duration::from_millis(args.max_batch_delay_ms),
+            max_batch_bytes: args.max_batch_bytes,
+            ..WriterConfig::default()
+        },
+        ..Options::default()
+    };
+    let run = root.join("fencelog-bench").join(run_id());
+    let record = Bytes::from(vec![b'x'; args.record_bytes]);
+    let duration = Duration::from_secs(args.seconds.get());
+
+    println!(
+        "Store `{}`, {} byte records, batches of up to {} bytes or {} ms, {} s per level.\n",
+        args.store, args.record_bytes, args.max_batch_bytes, args.max_batch_delay_ms, args.seconds
+    );
+    println!(
+        "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends |"
+    );
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
+    for (level, concurrency) in args.concurrency.into_iter().enumerate() {
+        let concurrency = concurrency.get();
+        let log = Log::new(
+            store.clone(),
+            run.clone()
+                .join(format!("level-{level}-concurrency-{concurrency}")),
+            options.clone(),
+        );
+        let measurement = measure(&log, &store, concurrency, &record, duration).await?;
+        println!("{}", row(&measurement, args.record_bytes));
+    }
+    println!();
+    Ok(())
+}
+
+fn connect(url: &Url) -> object_store::Result<(Arc<dyn ObjectStore>, Path)> {
+    let config = std::env::vars().filter(|(key, _)| {
+        ["AWS_", "GOOGLE_", "AZURE_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+    });
+    let (store, root) = parse_url_opts(url, config)?;
+    Ok((Arc::from(store), root))
+}
+
+fn run_id() -> String {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since_epoch.as_millis().to_string()
+}
+
+/// Each appender sends its next record once the previous one is durable.
+async fn measure(
+    log: &Log,
+    store: &CountingStore,
+    concurrency: usize,
+    record: &Bytes,
+    duration: Duration,
+) -> fencelog::Result<Measurement> {
+    let writer = Arc::new(log.writer().await?);
+    let before = store.requests();
+    let started = Instant::now();
+    let deadline = started + duration;
+    let appenders = (0..concurrency).map(|_| {
+        let writer = Arc::clone(&writer);
+        let record = record.clone();
+        tokio::spawn(async move {
+            let mut latencies = Vec::new();
+            while Instant::now() < deadline {
+                let sent = Instant::now();
+                writer.append(record.clone()).await?;
+                latencies.push(sent.elapsed());
+            }
+            fencelog::Result::Ok(latencies)
+        })
+    });
+
+    let mut latencies = Vec::new();
+    for appender in join_all(appenders).await {
+        latencies.extend(appender.expect("appender does not panic")?);
+    }
+    let elapsed = started.elapsed();
+    latencies.sort_unstable();
+    Ok(Measurement {
+        concurrency,
+        elapsed,
+        sorted_latencies: latencies,
+        requests: store.requests() - before,
+    })
+}
+
+fn row(measurement: &Measurement, record_bytes: usize) -> String {
+    let latencies = &measurement.sorted_latencies;
+    let appends = latencies.len() as f64;
+    let seconds = measurement.elapsed.as_secs_f64();
+    let per_million_appends = |requests: u64| requests as f64 * 1e6 / appends;
+    format!(
+        "| {} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} |",
+        measurement.concurrency,
+        appends / seconds,
+        appends * record_bytes as f64 / seconds / (1 << 20) as f64,
+        millis(percentile(latencies, 0.50)),
+        millis(percentile(latencies, 0.99)),
+        millis(percentile(latencies, 1.0)),
+        per_million_appends(measurement.requests.puts),
+        per_million_appends(measurement.requests.gets),
+    )
+}
+
+/// Nearest-rank percentile of a non-empty, sorted slice.
+fn percentile(sorted: &[Duration], fraction: f64) -> Duration {
+    let rank = (fraction * sorted.len() as f64).ceil() as usize;
+    sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1e3
+}

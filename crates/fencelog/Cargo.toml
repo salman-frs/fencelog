@@ -23,5 +23,6 @@ tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 futures = "0.3"
-object_store = { version = "0.14", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "gcp"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
+url = "2.5"

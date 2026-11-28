@@ -1,43 +1,21 @@
-//! Every test runs against an in-memory store, and also against an S3-compatible store when
-//! `FENCELOG_S3_BUCKET` is set. The S3 client reads `FENCELOG_S3_ENDPOINT` and the standard
-//! `AWS_*` variables.
+mod common;
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use fencelog::{Error, Log, Options, Reader, WriterConfig};
 use futures::StreamExt;
 use futures::future::join_all;
-use object_store::aws::AmazonS3Builder;
-use object_store::memory::InMemory;
+use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
-use object_store::{ObjectStore, PutMode, PutOptions, UpdateVersion};
 use tokio::time::timeout;
 
+use common::{stores, unique_path};
+
 const PATIENCE: Duration = Duration::from_secs(10);
-
-fn stores() -> Vec<Arc<dyn ObjectStore>> {
-    let mut stores: Vec<Arc<dyn ObjectStore>> = vec![Arc::new(InMemory::new())];
-    if let Ok(bucket) = std::env::var("FENCELOG_S3_BUCKET") {
-        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
-        if let Ok(endpoint) = std::env::var("FENCELOG_S3_ENDPOINT") {
-            builder = builder.with_endpoint(endpoint).with_allow_http(true);
-        }
-        stores.push(Arc::new(builder.build().expect("valid S3 configuration")));
-    }
-    stores
-}
-
-fn unique_path(test: &str) -> Path {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    Path::from(format!("fencelog-tests/{test}-{nanos}"))
-}
 
 fn fast_options() -> Options {
     Options {
@@ -221,6 +199,27 @@ async fn writer_rejects_trimming_past_the_durable_end() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claims_and_readers_find_their_place_in_a_long_log() {
+    for store in stores() {
+        let log = Log::new(store, unique_path("long"), fast_options());
+        let first = log.writer().await.unwrap();
+        for i in 0..40 {
+            first.append(format!("record {i}")).await.unwrap();
+        }
+        first.trim_before(10).await.unwrap();
+
+        let second = log.writer().await.unwrap();
+        assert_eq!(second.append("record 40").await.unwrap(), 40);
+
+        let mut reader = log.read_from(25);
+        for expected in 25..=40 {
+            let record = (expected, format!("record {expected}"));
+            assert_eq!(next_data(&mut reader).await, record);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn hung_requests_time_out_and_are_retried() {
     for store in stores() {
         let store = Arc::new(ThrottledStore::new(store, ThrottleConfig::default()));
@@ -261,36 +260,6 @@ async fn through_a_hang<T>(
         .await
         .expect("work finishes after the hang");
     result
-}
-
-/// The protocol is only safe on stores that enforce both preconditions.
-#[tokio::test(flavor = "multi_thread")]
-async fn store_enforces_conditional_writes() {
-    for store in stores() {
-        let path = unique_path("preconditions").join("object");
-        let create = || PutOptions::from(PutMode::Create);
-
-        let first = store.put_opts(&path, "a".into(), create()).await.unwrap();
-        let again = store.put_opts(&path, "b".into(), create()).await;
-        assert!(
-            matches!(again, Err(object_store::Error::AlreadyExists { .. })),
-            "{again:?}"
-        );
-
-        let matching = PutOptions::from(PutMode::Update(UpdateVersion::from(first)));
-        let second = store
-            .put_opts(&path, "c".into(), matching.clone())
-            .await
-            .unwrap();
-        let stale = store.put_opts(&path, "d".into(), matching).await;
-        assert!(
-            matches!(stale, Err(object_store::Error::Precondition { .. })),
-            "{stale:?}"
-        );
-
-        let current = PutOptions::from(PutMode::Update(UpdateVersion::from(second)));
-        store.put_opts(&path, "e".into(), current).await.unwrap();
-    }
 }
 
 async fn list_segments(store: &dyn ObjectStore, path: &Path) -> Vec<String> {

@@ -22,7 +22,7 @@ let mut records = log.read_from(offset); // follows the tail
 let record = records.next().await.unwrap()?;
 ```
 
-The store can be any [`object_store`](https://docs.rs/object_store) implementation that supports conditional writes (`If-None-Match` and `If-Match`) and strong read-after-write consistency.
+The store can be any [`object_store`](https://docs.rs/object_store) implementation that supports conditional writes (`If-None-Match` and `If-Match`) and strong read-after-write consistency. CI runs the [conformance suite](CONTRIBUTING.md#conformance) on SeaweedFS (S3 API) and Azurite (Azure Blob API).
 
 ## Crates
 
@@ -31,6 +31,7 @@ The store can be any [`object_store`](https://docs.rs/object_store) implementati
 | [fencelog](crates/fencelog) | The library: a driver on tokio and `object_store` |
 | [fencelog-core](crates/fencelog-core) | Protocol state machines without IO |
 | [fencelog-sim](crates/fencelog-sim) | Deterministic simulation with faults, crashes and pauses |
+| [fencelog-bench](crates/fencelog-bench) | Append benchmark against any store |
 
 ## Documentation
 
