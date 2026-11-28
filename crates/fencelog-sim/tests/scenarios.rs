@@ -1,0 +1,509 @@
+//! Interleavings that random runs rarely produce, replayed step by step.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use fencelog_core::format::Segment;
+use fencelog_core::{
+    Claim, Error, IoError, IoId, IoResult, LogId, Op, Reader, ReaderConfig, Request, SegmentHeader,
+    SegmentId, Writer, WriterConfig, WriterEvent, WriterId,
+};
+use fencelog_sim::SimStore;
+
+const NOW: Duration = Duration::from_secs(1);
+
+trait Machine {
+    fn poll_request(&mut self) -> Option<Request>;
+    fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration);
+}
+
+impl Machine for Claim {
+    fn poll_request(&mut self) -> Option<Request> {
+        Claim::poll_request(self)
+    }
+    fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration) {
+        Claim::handle_io(self, id, result, now);
+    }
+}
+
+impl Machine for Writer {
+    fn poll_request(&mut self) -> Option<Request> {
+        Writer::poll_request(self)
+    }
+    fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration) {
+        Writer::handle_io(self, id, result, now);
+    }
+}
+
+impl Machine for Reader {
+    fn poll_request(&mut self) -> Option<Request> {
+        Reader::poll_request(self)
+    }
+    fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration) {
+        Reader::handle_io(self, id, result, now);
+    }
+}
+
+fn execute(machine: &mut impl Machine, store: &mut SimStore, request: Request) {
+    let result = store.apply(&request.op);
+    machine.handle_io(request.id, result, NOW);
+}
+
+/// Executes requests one at a time until the machine sends no more.
+fn settle(machine: &mut impl Machine, store: &mut SimStore) {
+    while let Some(request) = machine.poll_request() {
+        execute(machine, store, request);
+    }
+}
+
+fn config() -> WriterConfig {
+    WriterConfig {
+        max_batch_delay: Duration::ZERO,
+        deletion_grace: Duration::ZERO,
+        ..WriterConfig::default()
+    }
+}
+
+/// Claims the log, creating it with `LogId(id)` if needed.
+fn claim(store: &mut SimStore, id: u128) -> Writer {
+    let mut claim = Claim::new(WriterId(id), LogId(id), config());
+    settle(&mut claim, store);
+    claim
+        .poll_outcome()
+        .expect("claim finished")
+        .expect("claim succeeded")
+}
+
+fn append(writer: &mut Writer, store: &mut SimStore, data: &'static str) {
+    writer
+        .append(Bytes::from_static(data.as_bytes()), NOW)
+        .unwrap();
+    settle(writer, store);
+}
+
+fn trim(writer: &mut Writer, store: &mut SimStore, offset: u64) {
+    writer.trim_before(offset, NOW).unwrap();
+    settle(writer, store);
+}
+
+fn trim_everything(writer: &mut Writer, store: &mut SimStore) {
+    let end = writer.durable_offset();
+    writer.trim_before(end, NOW).unwrap();
+    settle(writer, store);
+}
+
+fn events(writer: &mut Writer) -> Vec<WriterEvent> {
+    std::iter::from_fn(|| writer.poll_event()).collect()
+}
+
+/// Starts a claim and stops it right after its manifest write, before it probes the tail.
+fn claim_paused_after_manifest_write(store: &mut SimStore, id: u128) -> (Claim, Request) {
+    claim_paused_at(store, id, config(), |op| {
+        matches!(op, Op::GetSegmentHeader { .. })
+    })
+}
+
+/// Starts a claim and runs it until it sends a request that `pause` picks.
+fn claim_paused_at(
+    store: &mut SimStore,
+    id: u128,
+    config: WriterConfig,
+    pause: impl Fn(&Op) -> bool,
+) -> (Claim, Request) {
+    let mut claim = Claim::new(WriterId(id), LogId(id), config);
+    loop {
+        let request = claim.poll_request().unwrap();
+        if pause(&request.op) {
+            return (claim, request);
+        }
+        execute(&mut claim, store, request);
+    }
+}
+
+/// Runs the writer from `now`, answering each request with `respond` and following its timers
+/// up to `until`. Returns the time it stopped at.
+fn run(
+    writer: &mut Writer,
+    store: &mut SimStore,
+    mut now: Duration,
+    until: Duration,
+    respond: impl Fn(&mut SimStore, &Op) -> IoResult,
+) -> Duration {
+    loop {
+        while let Some(request) = writer.poll_request() {
+            let result = respond(store, &request.op);
+            writer.handle_io(request.id, result, now);
+        }
+        match writer.poll_timeout() {
+            Some(at) if at <= until => {
+                now = now.max(at);
+                writer.handle_timeout(now);
+            }
+            _ => return now,
+        }
+    }
+}
+
+fn store_answers(store: &mut SimStore, op: &Op) -> IoResult {
+    store.apply(op)
+}
+
+fn refusing(refused: impl Fn(&Op) -> bool) -> impl Fn(&mut SimStore, &Op) -> IoResult {
+    move |store, op| {
+        if refused(op) {
+            Err(IoError::Unavailable("refused".into()))
+        } else {
+            store.apply(op)
+        }
+    }
+}
+
+const OUTAGE: Duration = Duration::from_secs(60);
+
+fn resume(mut claim: Claim, probe: Request, store: &mut SimStore) -> Result<Writer, Error> {
+    execute(&mut claim, store, probe);
+    settle(&mut claim, store);
+    claim.poll_outcome().expect("claim finished")
+}
+
+fn exists(store: &mut SimStore, segment: u64) -> bool {
+    let op = Op::GetSegmentHeader {
+        segment: SegmentId(segment),
+    };
+    match store.apply(&op) {
+        Ok(_) => true,
+        Err(IoError::NotFound) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn paused_writer_cannot_commit_into_a_collected_slot() {
+    let mut store = SimStore::default();
+    let mut old = claim(&mut store, 1);
+    append(&mut old, &mut store, "a0");
+    events(&mut old);
+
+    let mut new = claim(&mut store, 2);
+    append(&mut new, &mut store, "b1");
+    trim_everything(&mut new, &mut store);
+
+    assert!(
+        !exists(&mut store, 2) && !exists(&mut store, 4),
+        "data was collected"
+    );
+    assert!(exists(&mut store, 3), "the new writer's fence was kept");
+
+    append(&mut old, &mut store, "a1");
+    assert_eq!(events(&mut old), [WriterEvent::Stopped(Error::Fenced)]);
+}
+
+#[test]
+fn stale_claim_is_fenced_after_segments_were_collected() {
+    let mut store = SimStore::default();
+    let mut first = claim(&mut store, 1);
+    append(&mut first, &mut store, "a0");
+    append(&mut first, &mut store, "a1");
+
+    let (mut stale, paused_probe) = claim_paused_after_manifest_write(&mut store, 9);
+
+    let mut newer = claim(&mut store, 2);
+    append(&mut newer, &mut store, "b2");
+    trim_everything(&mut newer, &mut store);
+    assert!(!exists(&mut store, 2), "data was collected");
+
+    execute(&mut stale, &mut store, paused_probe);
+    settle(&mut stale, &mut store);
+    assert!(matches!(stale.poll_outcome(), Some(Err(Error::Fenced))));
+}
+
+/// Two claims pause after their manifest writes while the writer trims the log to its end and
+/// deletes segment 2. Each then fences the first slot it finds free: the first takes deleted
+/// slot 2, and the second takes the trim segment 3 with an offset copied from the first.
+fn log_with_a_stale_fence_at_the_trim_segment() -> (SimStore, Writer) {
+    let mut store = SimStore::default();
+    let (first_stale, first_probe) = claim_paused_after_manifest_write(&mut store, 8);
+    let (second_stale, second_probe) = claim_paused_after_manifest_write(&mut store, 9);
+
+    let mut writer = claim(&mut store, 1);
+    append(&mut writer, &mut store, "r0");
+    trim_everything(&mut writer, &mut store);
+    assert!(!exists(&mut store, 2), "segment 2 was collected");
+
+    let first = resume(first_stale, first_probe, &mut store);
+    let second = resume(second_stale, second_probe, &mut store);
+    assert_eq!(
+        (first.err(), second.err()),
+        (Some(Error::Fenced), Some(Error::Fenced))
+    );
+    assert!(
+        exists(&mut store, 3),
+        "a stale fence holds the trim segment"
+    );
+    events(&mut writer);
+    (store, writer)
+}
+
+fn read_one(store: &mut SimStore, offset: u64) -> (u64, Bytes) {
+    let mut reader = Reader::new(offset, ReaderConfig::default());
+    settle(&mut reader, store);
+    let record = reader.poll_record().expect("a record").expect("readable");
+    (record.offset, record.data)
+}
+
+#[test]
+fn writer_and_readers_step_over_a_stale_fence() {
+    let (mut store, mut writer) = log_with_a_stale_fence_at_the_trim_segment();
+    append(&mut writer, &mut store, "r1");
+    assert_eq!(
+        events(&mut writer),
+        [WriterEvent::Durable { next_offset: 2 }]
+    );
+    assert_eq!(read_one(&mut store, 1), (1, Bytes::from("r1")));
+}
+
+#[test]
+fn next_claim_ignores_the_offset_of_a_stale_fence() {
+    let (mut store, mut writer) = log_with_a_stale_fence_at_the_trim_segment();
+    let mut next = claim(&mut store, 2);
+    assert_eq!(next.durable_offset(), 1);
+    append(&mut next, &mut store, "r1");
+    assert_eq!(read_one(&mut store, 1), (1, Bytes::from("r1")));
+
+    append(&mut writer, &mut store, "late");
+    assert_eq!(events(&mut writer), [WriterEvent::Stopped(Error::Fenced)]);
+}
+
+#[test]
+fn reader_waiting_on_an_empty_log_reports_trim_instead_of_a_gap() {
+    let mut store = SimStore::default();
+    let (stale, probe) = claim_paused_after_manifest_write(&mut store, 9);
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    settle(&mut reader, &mut store);
+    assert!(reader.poll_record().is_none(), "the log is empty");
+
+    let mut writer = claim(&mut store, 1);
+    append(&mut writer, &mut store, "r0");
+    trim_everything(&mut writer, &mut store);
+    assert_eq!(resume(stale, probe, &mut store).err(), Some(Error::Fenced));
+    assert!(exists(&mut store, 2), "a stale fence replaced segment 2");
+    append(&mut writer, &mut store, "r1");
+
+    reader.handle_timeout(NOW + Duration::from_secs(1));
+    settle(&mut reader, &mut store);
+    assert_eq!(
+        reader.poll_record(),
+        Some(Err(Error::Trimmed { trim_before: 1 }))
+    );
+}
+
+#[test]
+fn unbounded_durations_do_not_overflow() {
+    let forever = Duration::MAX;
+    let mut store = SimStore::default();
+    let config = WriterConfig {
+        max_batch_bytes: 1,
+        max_batch_delay: forever,
+        deletion_grace: forever,
+        ..config()
+    };
+    let mut claim = Claim::new(WriterId(1), LogId(1), config);
+    settle(&mut claim, &mut store);
+    let mut writer = claim.poll_outcome().unwrap().unwrap();
+    append(&mut writer, &mut store, "r0");
+    trim_everything(&mut writer, &mut store);
+    assert_eq!(writer.poll_timeout(), Some(forever));
+
+    let reader_config = ReaderConfig {
+        min_poll_delay: forever,
+        max_poll_delay: forever,
+        manifest_refresh: forever,
+        ..ReaderConfig::default()
+    };
+    let mut reader = Reader::new(1, reader_config);
+    settle(&mut reader, &mut store);
+    assert_eq!(reader.poll_timeout(), Some(forever));
+    reader.handle_timeout(forever);
+    settle(&mut reader, &mut store);
+    assert_eq!(reader.poll_timeout(), Some(forever));
+}
+
+#[test]
+fn reader_reports_trim_instead_of_skipping_past_a_stray_fence() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    for record in ["r0", "r1", "r2", "r3"] {
+        append(&mut writer, &mut store, record);
+    }
+
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    let first = loop {
+        if let Some(record) = reader.poll_record() {
+            break record.unwrap();
+        }
+        let request = reader.poll_request().unwrap();
+        execute(&mut reader, &mut store, request);
+    };
+    assert_eq!(first.offset, 0);
+
+    trim(&mut writer, &mut store, 2);
+    assert!(!exists(&mut store, 3), "segment 3 was collected");
+    let stray_fence = Segment {
+        header: SegmentHeader {
+            log_id: LogId(1),
+            segment: SegmentId(3),
+            epoch: 1,
+            writer_id: WriterId(77),
+            first_offset: 2,
+            record_count: 0,
+        },
+        records: Vec::new(),
+    };
+    let op = Op::PutSegment {
+        segment: SegmentId(3),
+        body: stray_fence.encode(),
+    };
+    store.apply(&op).unwrap();
+
+    settle(&mut reader, &mut store);
+    assert_eq!(
+        reader.poll_record(),
+        Some(Err(Error::Trimmed { trim_before: 2 }))
+    );
+}
+
+#[test]
+fn failed_trim_is_reported_and_commits_continue() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    append(&mut writer, &mut store, "r0");
+    events(&mut writer);
+
+    writer.trim_before(1, NOW).unwrap();
+    writer.append(Bytes::from_static(b"r1"), NOW).unwrap();
+    let is_commit = |op: &Op| matches!(op, Op::PutSegment { .. });
+    let maintenance = refusing(|op| !is_commit(op));
+    let now = run(&mut writer, &mut store, NOW, NOW + OUTAGE, maintenance);
+    assert_eq!(
+        events(&mut writer),
+        [
+            WriterEvent::Durable { next_offset: 2 },
+            WriterEvent::TrimFailed(Error::Unavailable("refused".into())),
+        ]
+    );
+
+    writer.trim_before(1, now).unwrap();
+    run(&mut writer, &mut store, now, now, store_answers);
+    assert_eq!(
+        events(&mut writer),
+        [WriterEvent::Trimmed { trim_before: 1 }]
+    );
+}
+
+#[test]
+fn deletion_is_retried_until_the_store_accepts_it() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    append(&mut writer, &mut store, "r0");
+    append(&mut writer, &mut store, "r1");
+    events(&mut writer);
+
+    writer.trim_before(2, NOW).unwrap();
+    let is_delete = |op: &Op| matches!(op, Op::DeleteSegment { .. });
+    let now = run(
+        &mut writer,
+        &mut store,
+        NOW,
+        NOW + OUTAGE,
+        refusing(is_delete),
+    );
+    assert_eq!(
+        events(&mut writer),
+        [WriterEvent::Trimmed { trim_before: 2 }]
+    );
+    assert!(exists(&mut store, 2), "deletes were refused");
+
+    run(&mut writer, &mut store, now, Duration::MAX, store_answers);
+    assert!(
+        !exists(&mut store, 2) && !exists(&mut store, 3),
+        "data was collected"
+    );
+    assert_eq!(writer.poll_timeout(), None, "nothing is left to collect");
+}
+
+#[test]
+fn trim_after_a_lost_manifest_response_builds_on_the_landed_write() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    append(&mut writer, &mut store, "r0");
+    append(&mut writer, &mut store, "r1");
+    events(&mut writer);
+
+    writer.trim_before(1, NOW).unwrap();
+    let responses_lost = |store: &mut SimStore, op: &Op| match op {
+        Op::PutManifest { .. } => {
+            let _ = store.apply(op);
+            Err(IoError::Unavailable("response lost".into()))
+        }
+        _ => store.apply(op),
+    };
+    let now = run(&mut writer, &mut store, NOW, NOW + OUTAGE, responses_lost);
+    assert_eq!(
+        events(&mut writer),
+        [WriterEvent::TrimFailed(Error::Unavailable(
+            "response lost".into()
+        ))]
+    );
+
+    writer.trim_before(2, now).unwrap();
+    run(&mut writer, &mut store, now, Duration::MAX, store_answers);
+    assert_eq!(
+        events(&mut writer),
+        [
+            WriterEvent::Trimmed { trim_before: 1 },
+            WriterEvent::Trimmed { trim_before: 2 },
+        ]
+    );
+}
+
+#[test]
+fn claim_gives_up_while_an_earlier_writer_keeps_committing() {
+    let mut store = SimStore::default();
+    let mut old = claim(&mut store, 1);
+    let mut claim = Claim::new(WriterId(2), LogId(2), config());
+    let outcome = (0..1_000).find_map(|_| {
+        let request = claim.poll_request().expect("the claim is running");
+        if matches!(request.op, Op::PutSegment { .. }) {
+            append(&mut old, &mut store, "first into the slot");
+        }
+        execute(&mut claim, &mut store, request);
+        claim.poll_outcome()
+    });
+    assert_eq!(
+        outcome.expect("the claim gave up").err(),
+        Some(Error::Contended)
+    );
+    assert!(
+        events(&mut old)
+            .iter()
+            .all(|event| matches!(event, WriterEvent::Durable { .. })),
+        "the earlier writer was not fenced"
+    );
+}
+
+#[test]
+fn claim_that_loses_its_fence_slot_to_a_newer_claim_is_fenced() {
+    let mut store = SimStore::default();
+    claim(&mut store, 1);
+    let one_attempt = WriterConfig {
+        max_fence_attempts: 1,
+        ..config()
+    };
+    let is_fence_write = |op: &Op| matches!(op, Op::PutSegment { .. });
+    let (mut stale, fence_write) = claim_paused_at(&mut store, 8, one_attempt, is_fence_write);
+
+    claim(&mut store, 2);
+    execute(&mut stale, &mut store, fence_write);
+    settle(&mut stale, &mut store);
+    assert_eq!(stale.poll_outcome().unwrap().err(), Some(Error::Fenced));
+}

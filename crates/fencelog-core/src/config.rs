@@ -1,0 +1,76 @@
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub initial_backoff: Duration,
+    pub max_backoff: Duration,
+    /// Attempts per operation, including the first one.
+    pub max_attempts: u32,
+}
+
+impl RetryPolicy {
+    pub(crate) fn backoff(&self, failed_attempts: u32) -> Duration {
+        let doublings = failed_attempts.saturating_sub(1).min(31);
+        self.initial_backoff
+            .saturating_mul(1 << doublings)
+            .min(self.max_backoff)
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        RetryPolicy {
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_secs(5),
+            max_attempts: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterConfig {
+    /// A batch is written as soon as it holds this many record bytes.
+    pub max_batch_bytes: usize,
+    /// A batch is written at the latest this long after its first record was appended.
+    pub max_batch_delay: Duration,
+    /// How long trimmed segments stay readable before they are deleted.
+    pub deletion_grace: Duration,
+    /// A claim fails with [`Error::Contended`](crate::Error::Contended) once this many of its
+    /// fence writes found the slot taken, which keeps happening while an earlier writer commits.
+    pub max_fence_attempts: u32,
+    pub retry: RetryPolicy,
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        WriterConfig {
+            max_batch_bytes: 1 << 20,
+            max_batch_delay: Duration::from_millis(10),
+            deletion_grace: Duration::from_secs(5 * 60),
+            max_fence_attempts: 10,
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderConfig {
+    /// First delay before polling for a segment that does not exist yet.
+    pub min_poll_delay: Duration,
+    /// The polling delay doubles while the tail stays idle, up to this value.
+    pub max_poll_delay: Duration,
+    /// While waiting at the tail, the manifest is re-read at most this often to notice trims.
+    pub manifest_refresh: Duration,
+    pub retry: RetryPolicy,
+}
+
+impl Default for ReaderConfig {
+    fn default() -> Self {
+        ReaderConfig {
+            min_poll_delay: Duration::from_millis(25),
+            max_poll_delay: Duration::from_secs(1),
+            manifest_refresh: Duration::from_secs(30),
+            retry: RetryPolicy::default(),
+        }
+    }
+}

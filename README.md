@@ -1,0 +1,42 @@
+# Fencelog
+
+Fencelog is a Rust library for durable, append-only logs on object storage such as S3. Use it as a write-ahead log, event log or queue without running Kafka, a database or a cluster. The bucket holds all state, a new writer fences the old one, and any number of readers follow the tail.
+
+Status: early development. The API and the storage format may still change.
+
+## Usage
+
+```rust
+use std::sync::Arc;
+
+use fencelog::{Log, Options};
+use futures::StreamExt;
+use object_store::memory::InMemory;
+
+let log = Log::new(Arc::new(InMemory::new()), "orders", Options::default());
+
+let writer = log.writer().await?; // claims the log and fences the previous writer
+let offset = writer.append("first order").await?; // returns once the record is durable
+
+let mut records = log.read_from(offset); // follows the tail
+let record = records.next().await.unwrap()?;
+```
+
+The store can be any [`object_store`](https://docs.rs/object_store) implementation that supports conditional writes (`If-None-Match` and `If-Match`) and strong read-after-write consistency.
+
+## Crates
+
+| Crate | Contents |
+|---|---|
+| [fencelog](crates/fencelog) | The library: a driver on tokio and `object_store` |
+| [fencelog-core](crates/fencelog-core) | Protocol state machines without IO |
+| [fencelog-sim](crates/fencelog-sim) | Deterministic simulation with faults, crashes and pauses |
+
+## Documentation
+
+- [Format and protocol](spec/format.md)
+- [Contributing](CONTRIBUTING.md)
+
+## License
+
+[Apache-2.0](LICENSE)

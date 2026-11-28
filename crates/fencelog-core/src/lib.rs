@@ -1,0 +1,28 @@
+//! Sans-IO protocol core for Fencelog.
+//!
+//! The state machines in this crate never touch the network, a clock or an async runtime.
+//! A driver executes the [`Request`]s they emit against object storage, feeds the results back
+//! with `handle_io`, and passes the current time as a [`Duration`](std::time::Duration) measured
+//! from an origin of its choosing. A state machine waits for the result of every request, so
+//! the driver must fail a request with [`IoError::Unavailable`] once it takes too long.
+//!
+//! - [`Claim`] takes ownership of a log and turns into a [`Writer`].
+//! - [`Writer`] appends records, trims the log and deletes trimmed segments.
+//! - [`Reader`] reads records from an offset and follows the tail.
+
+mod claim;
+mod config;
+mod error;
+pub mod format;
+mod io;
+mod reader;
+mod search;
+mod writer;
+
+pub use claim::Claim;
+pub use config::{ReaderConfig, RetryPolicy, WriterConfig};
+pub use error::Error;
+pub use format::{LogId, Manifest, SegmentHeader, SegmentId, WriterId};
+pub use io::{IoError, IoId, IoResult, Op, Request, Response, Version};
+pub use reader::{Reader, Record};
+pub use writer::{Writer, WriterEvent};
