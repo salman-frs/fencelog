@@ -18,7 +18,7 @@ bytes = "1.12"
 futures-core = "0.3"
 getrandom = "0.4"
 object_store = { version = "0.14", default-features = false }
-fencelog-core = { version = "0.2.0", path = "../fencelog-core" }
+fencelog-core = { version = "0.3.0", path = "../fencelog-core" }
 tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
