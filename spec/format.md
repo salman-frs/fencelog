@@ -52,6 +52,8 @@ A segment is created once with `If-None-Match: *` and never changed.
 
 Exactly `record_count` records follow the header, each `[len: u32][crc: u32][len bytes]`, with nothing after the last one.
 
+A segment is at most 64 MiB (67,108,864 bytes) including its header, so a record holds at most 67,108,786 bytes. Readers reject longer segments. The bound keeps every segment far below the single-PUT limit of each supported store and bounds what a reader holds in memory.
+
 Offsets have no gaps: each data segment starts where the previous data segment ends. A fence's `first_offset` may be stale, so the protocol never reads offsets from fences.
 
 ## Claim
@@ -65,7 +67,7 @@ Offsets have no gaps: each data segment starts where the previous data segment e
 
 ## Commit
 
-A writer has one segment write in flight. It commits a batch by creating the segment after its last one.
+A writer has one segment write in flight. It commits a batch by creating the segment after its last one. Records appended meanwhile wait for the next commit, which takes as many of the oldest as fit in the configured segment size, and at least one.
 
 - On `412`, it reads the header in that slot:
   - The header it wrote: an earlier attempt succeeded.

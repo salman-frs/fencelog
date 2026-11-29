@@ -10,11 +10,21 @@ pub const FORMAT_VERSION: u16 = 1;
 pub const MANIFEST_KEY: &str = "manifest";
 pub const MANIFEST_LEN: usize = 74;
 pub const SEGMENT_HEADER_LEN: usize = 70;
+/// Length and checksum in front of each record.
+pub const RECORD_PREFIX_LEN: usize = 8;
+/// Upper bound on the length of a segment object, header included.
+pub const MAX_SEGMENT_LEN: usize = 64 << 20;
+/// Largest record that fits in a segment.
+pub const MAX_RECORD_LEN: usize = MAX_SEGMENT_LEN - SEGMENT_HEADER_LEN - RECORD_PREFIX_LEN;
 
 const MANIFEST_MAGIC: &[u8; 4] = b"FLMF";
 const SEGMENT_MAGIC: &[u8; 4] = b"FLSG";
-const RECORD_PREFIX_LEN: usize = 8;
 const CRC_LEN: usize = 4;
+
+/// Bytes a record takes up in a segment.
+pub(crate) fn stored_record_len(record: &[u8]) -> usize {
+    RECORD_PREFIX_LEN + record.len()
+}
 
 /// Position of a segment in the log. Segments are numbered from 1 without gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -210,7 +220,7 @@ impl Segment {
         let records_len: usize = self
             .records
             .iter()
-            .map(|record| RECORD_PREFIX_LEN + record.len())
+            .map(|record| stored_record_len(record))
             .sum();
         let mut buf = BytesMut::with_capacity(SEGMENT_HEADER_LEN + records_len);
         self.header.encode_into(&mut buf);
@@ -224,6 +234,9 @@ impl Segment {
     }
 
     pub fn decode(body: Bytes) -> Result<Segment, Error> {
+        if body.len() > MAX_SEGMENT_LEN {
+            return Err(corrupt(format!("segment has {} bytes", body.len())));
+        }
         let header = SegmentHeader::decode(&body)?;
         let fits = (body.len() - SEGMENT_HEADER_LEN) / RECORD_PREFIX_LEN;
         let mut records = Vec::with_capacity(fits.min(header.record_count as usize));
@@ -371,6 +384,23 @@ mod tests {
             header.encode_into(&mut body);
             assert!(Segment::decode(body.freeze()).is_err());
         }
+    }
+
+    #[test]
+    fn segments_over_the_maximum_length_are_rejected() {
+        let largest = Segment {
+            header: header(1),
+            records: vec![Bytes::from(vec![0; MAX_RECORD_LEN])],
+        };
+        let body = largest.encode();
+        assert_eq!(body.len(), MAX_SEGMENT_LEN);
+        assert_eq!(Segment::decode(body), Ok(largest));
+
+        let too_long = Segment {
+            header: header(2),
+            records: vec![Bytes::from(vec![0; MAX_RECORD_LEN]), Bytes::new()],
+        };
+        assert!(Segment::decode(too_long.encode()).is_err());
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod writer;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use fencelog_core::format::MAX_RECORD_LEN;
 use fencelog_core::{Claim, LogId, WriterId};
 pub use fencelog_core::{Error, ReaderConfig, Record, RetryPolicy, WriterConfig};
 use object_store::ObjectStore;

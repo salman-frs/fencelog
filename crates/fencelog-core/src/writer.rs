@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::format::{Manifest, Segment, SegmentHeader, SegmentId, WriterId};
+use crate::format::{
+    MAX_RECORD_LEN, MAX_SEGMENT_LEN, Manifest, SEGMENT_HEADER_LEN, Segment, SegmentHeader,
+    SegmentId, WriterId, stored_record_len,
+};
 use crate::io::{
     Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Version, earliest, unexpected,
 };
@@ -26,9 +29,10 @@ pub enum WriterEvent {
 /// The owner of a log, created by a successful [`crate::Claim`].
 ///
 /// Appends are grouped into batches, and each batch is committed by creating the next segment.
-/// Only one segment write is in flight at a time. Trims and deletions run on a second lane so
-/// they never delay commits. Only [`Error::Fenced`] and [`Error::Corrupt`] from that lane stop
-/// the writer. After any other failure it waits [`RetryPolicy::max_backoff`] and starts over,
+/// Only one segment write is in flight at a time, and appends that arrive meanwhile are split
+/// into segments of at most [`WriterConfig::max_batch_bytes`]. Trims and deletions run on a
+/// second lane so they never delay commits. Only [`Error::Fenced`] and [`Error::Corrupt`] from
+/// that lane stop the writer. After any other failure it waits [`RetryPolicy::max_backoff`] and starts over,
 /// failing the trim in progress but not the deletion, which is tried again.
 ///
 /// [`RetryPolicy::max_backoff`]: crate::RetryPolicy::max_backoff
@@ -55,11 +59,42 @@ pub struct Writer {
     maintenance_lane: Lane,
 }
 
+/// Appended records that no segment write holds yet.
 #[derive(Default)]
 struct Batch {
-    records: Vec<Bytes>,
-    bytes: usize,
+    records: VecDeque<Bytes>,
+    stored_len: usize,
     started_at: Duration,
+}
+
+impl Batch {
+    fn push(&mut self, record: Bytes, now: Duration) {
+        if self.records.is_empty() {
+            self.started_at = now;
+        }
+        self.stored_len += stored_record_len(&record);
+        self.records.push_back(record);
+    }
+
+    fn segment_len(&self) -> usize {
+        SEGMENT_HEADER_LEN + self.stored_len
+    }
+
+    /// Takes the oldest records that fit in a segment of `max_len` bytes, and at least one.
+    fn take_segment(&mut self, max_len: usize) -> Vec<Bytes> {
+        let mut segment_len = SEGMENT_HEADER_LEN;
+        let mut count = 0;
+        for record in &self.records {
+            let record_len = stored_record_len(record);
+            if count > 0 && segment_len + record_len > max_len {
+                break;
+            }
+            segment_len += record_len;
+            count += 1;
+        }
+        self.stored_len -= segment_len - SEGMENT_HEADER_LEN;
+        self.records.drain(..count).collect()
+    }
 }
 
 enum Commit {
@@ -139,16 +174,12 @@ impl Writer {
         if let Some(error) = &self.stopped {
             return Err(error.clone());
         }
-        if u32::try_from(record.len()).is_err() {
+        if record.len() > MAX_RECORD_LEN {
             return Err(Error::InvalidArgument(
-                "record is larger than u32::MAX bytes",
+                "record is larger than MAX_RECORD_LEN bytes",
             ));
         }
-        if self.batch.records.is_empty() {
-            self.batch.started_at = now;
-        }
-        self.batch.bytes += record.len();
-        self.batch.records.push(record);
+        self.batch.push(record, now);
         let offset = self.next_offset;
         self.next_offset += 1;
         self.make_progress(now);
@@ -248,7 +279,11 @@ impl Writer {
 
     fn batch_is_due(&self, now: Duration) -> bool {
         !self.batch.records.is_empty()
-            && (self.batch.bytes >= self.config.max_batch_bytes || now >= self.batch_deadline())
+            && (self.batch.segment_len() >= self.max_segment_len() || now >= self.batch_deadline())
+    }
+
+    fn max_segment_len(&self) -> usize {
+        self.config.max_batch_bytes.min(MAX_SEGMENT_LEN)
     }
 
     fn batch_deadline(&self) -> Duration {
@@ -259,8 +294,9 @@ impl Writer {
     }
 
     fn write_batch(&mut self) {
-        let records = std::mem::take(&mut self.batch).records;
-        let record_count = u32::try_from(records.len()).expect("a batch holds under 2^32 records");
+        let records = self.batch.take_segment(self.max_segment_len());
+        let record_count =
+            u32::try_from(records.len()).expect("a segment holds fewer than 2^32 records");
         let header = SegmentHeader {
             log_id: self.manifest.log_id,
             segment: self.next_segment,

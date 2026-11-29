@@ -299,7 +299,8 @@ impl World {
         Ok(())
     }
 
-    /// A deleted slot may be created again, but only by a fence or with its original bytes.
+    /// A deleted slot may be created again, but only by a fence or with its original bytes. Only a
+    /// segment with a single record may exceed `max_batch_bytes`.
     fn record_applied(&mut self, op: &Op, result: &IoResult) -> Result<(), String> {
         match (op, result) {
             (Op::PutSegment { segment, body }, Ok(_)) => {
@@ -309,10 +310,16 @@ impl World {
                     .created
                     .entry(*segment)
                     .or_insert_with(|| body.clone());
-                let is_fence = SegmentHeader::decode(body).is_ok_and(|h| h.is_fence());
-                if original != body && !is_fence {
+                let header = SegmentHeader::decode(body).map_err(|e| e.to_string())?;
+                if original != body && !header.is_fence() {
                     return Err(format!(
                         "deleted segment {segment} was recreated with other data"
+                    ));
+                }
+                if header.record_count > 1 && body.len() > self.params.writer.max_batch_bytes {
+                    return Err(format!(
+                        "segment {segment} has {} bytes, over max_batch_bytes",
+                        body.len()
                     ));
                 }
             }
