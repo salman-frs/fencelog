@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use fencelog_core::format::{MANIFEST_KEY, SEGMENT_HEADER_LEN};
-use fencelog_core::{IoError, IoResult, Op, Response, SegmentId, Version};
+use fencelog_core::format::{CHUNK_HEADER_LEN, MANIFEST_KEY, SEGMENT_HEADER_LEN};
+use fencelog_core::{ChunkId, IoError, IoResult, Op, Response, SegmentId, Version};
 
 /// A linearizable object store. Every operation takes effect atomically when applied.
 #[derive(Default)]
@@ -32,17 +32,12 @@ impl SimStore {
             }
             Op::GetSegmentHeader { segment } => self.get(&segment.key(), SEGMENT_HEADER_LEN),
             Op::GetSegment { segment } => self.get(&segment.key(), usize::MAX),
-            Op::PutSegment { segment, body } => {
-                let key = segment.key();
-                if self.objects.contains_key(&key) {
-                    return Err(IoError::Conflict);
-                }
-                Ok(self.put(&key, body.clone()))
-            }
-            Op::DeleteSegment { segment } => {
-                self.objects.remove(&segment.key());
-                Ok(Response::default())
-            }
+            Op::PutSegment { segment, body } => self.create(&segment.key(), body),
+            Op::DeleteSegment { segment } => Ok(self.delete(&segment.key())),
+            Op::GetChunkHeader { chunk } => self.get(&chunk.key(), CHUNK_HEADER_LEN),
+            Op::GetChunk { chunk } => self.get(&chunk.key(), usize::MAX),
+            Op::PutChunk { chunk, body } => self.create(&chunk.key(), body),
+            Op::DeleteChunk { chunk } => Ok(self.delete(&chunk.key())),
         }
     }
 
@@ -55,10 +50,34 @@ impl SimStore {
     }
 
     pub(crate) fn segment_ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
-        self.objects.keys().filter_map(|key| {
-            let number = key.strip_prefix("segments/")?;
-            Some(SegmentId(number.parse().expect("segment keys are numeric")))
+        self.numbered("segments/").map(SegmentId)
+    }
+
+    pub(crate) fn chunk(&self, chunk: ChunkId) -> Option<&Bytes> {
+        self.objects.get(&chunk.key()).map(|o| &o.body)
+    }
+
+    pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = ChunkId> + '_ {
+        self.numbered("chunks/").map(ChunkId)
+    }
+
+    fn numbered<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.objects.keys().filter_map(move |key| {
+            let number = key.strip_prefix(prefix)?;
+            Some(number.parse().expect("object keys are numeric"))
         })
+    }
+
+    fn create(&mut self, key: &str, body: &Bytes) -> IoResult {
+        if self.objects.contains_key(key) {
+            return Err(IoError::Conflict);
+        }
+        Ok(self.put(key, body.clone()))
+    }
+
+    fn delete(&mut self, key: &str) -> Response {
+        self.objects.remove(key);
+        Response::default()
     }
 
     fn get(&self, key: &str, max_len: usize) -> IoResult {

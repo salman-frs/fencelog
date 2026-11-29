@@ -1,6 +1,6 @@
 # Fencelog
 
-Fencelog is a Rust library for durable, append-only logs on object storage such as S3. Use it as a write-ahead log, event log or queue without running Kafka, a database or a cluster. The bucket holds all state, a new writer fences the old one, and any number of readers follow the tail.
+Fencelog is a Rust library for durable, append-only logs on object storage such as S3. Use it as a write-ahead log, event log or queue without running Kafka, a database or a cluster. The bucket holds all state, a new writer fences the old one, and any number of readers follow the tail. The writer compacts small segments into chunks in the background, so reading a long log from the start takes one request per chunk instead of one per commit.
 
 Status: early development. The API and the storage format may still change.
 

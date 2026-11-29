@@ -6,7 +6,7 @@ use crate::format::{LogId, Manifest, Segment, SegmentHeader, SegmentId, WriterId
 use crate::io::{
     Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Response, Version, unexpected,
 };
-use crate::search::SegmentSearch;
+use crate::search::Search;
 use crate::{Error, Writer, WriterConfig};
 
 /// Takes ownership of a log and fences every earlier writer.
@@ -35,14 +35,14 @@ enum Step {
     CheckManifestWrite(Proposal),
     FindTail {
         manifest: Manifest,
-        search: SegmentSearch,
+        search: Search<SegmentHeader>,
     },
     /// The tail is a fence, whose offset cannot be trusted, so the next offset comes from the
     /// last data segment before it.
     FindNextOffset {
         manifest: Manifest,
         fence_at: SegmentId,
-        search: SegmentSearch,
+        search: Search<SegmentHeader>,
     },
     WriteFence {
         manifest: Manifest,
@@ -192,7 +192,7 @@ impl Claim {
                     if self.lost_fence_slots >= self.config.max_fence_attempts {
                         return Err(Error::Contended);
                     }
-                    let mut search = SegmentSearch::tail(fence.segment);
+                    let mut search = Search::tail(fence.segment);
                     search.observe(fence.segment, Some(found));
                     Ok(self.continue_tail_search(manifest, search))
                 }
@@ -247,11 +247,11 @@ impl Claim {
     }
 
     fn find_tail(&mut self, manifest: Manifest) -> Step {
-        let search = SegmentSearch::tail(manifest.trim_segment);
+        let search = Search::tail(manifest.segment_floor);
         self.continue_tail_search(manifest, search)
     }
 
-    fn continue_tail_search(&mut self, manifest: Manifest, search: SegmentSearch) -> Step {
+    fn continue_tail_search(&mut self, manifest: Manifest, search: Search<SegmentHeader>) -> Step {
         if let Some(segment) = search.probe() {
             self.send(Op::GetSegmentHeader { segment });
             return Step::FindTail { manifest, search };
@@ -259,12 +259,12 @@ impl Claim {
         let found = search.found().expect("search has finished");
         match found.previous {
             Some(tail) if tail.is_fence() => {
-                let search = SegmentSearch::offset(manifest.trim_segment, u64::MAX);
-                self.continue_offset_search(manifest, found.segment, search)
+                let search = Search::offset(manifest.segment_floor, u64::MAX);
+                self.continue_offset_search(manifest, found.at, search)
             }
             tail => {
-                let next_offset = tail.map_or(manifest.trim_before, |t| t.end_offset());
-                self.write_fence(manifest, found.segment, next_offset)
+                let next_offset = tail.map_or(manifest.segments_from(), |t| t.end_offset());
+                self.write_fence(manifest, found.at, next_offset)
             }
         }
     }
@@ -273,7 +273,7 @@ impl Claim {
         &mut self,
         manifest: Manifest,
         fence_at: SegmentId,
-        search: SegmentSearch,
+        search: Search<SegmentHeader>,
     ) -> Step {
         if let Some(segment) = search.probe() {
             self.send(Op::GetSegmentHeader { segment });
@@ -284,7 +284,7 @@ impl Claim {
             };
         }
         let last_data = search.found().expect("search has finished").previous;
-        let next_offset = last_data.map_or(manifest.trim_before, |data| data.end_offset());
+        let next_offset = last_data.map_or(manifest.segments_from(), |data| data.end_offset());
         self.write_fence(manifest, fence_at, next_offset)
     }
 

@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: [writers, readers, claims]
+        config: [writers, readers, claims, compaction, compactedReads]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6

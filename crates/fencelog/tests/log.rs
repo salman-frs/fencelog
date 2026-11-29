@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog::{Error, Log, MAX_RECORD_LEN, Options, Reader, WriterConfig};
+use fencelog::{CompactionConfig, Error, Log, MAX_RECORD_LEN, Options, Reader, WriterConfig};
 use futures::StreamExt;
 use futures::future::join_all;
 use object_store::ObjectStore;
@@ -187,6 +187,50 @@ async fn trimmed_records_are_rejected_and_their_segments_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn compacted_segments_are_read_from_chunks_and_trimmed_within_them() {
+    for store in stores() {
+        let path = unique_path("compaction");
+        let mut options = fast_options();
+        options.writer.compaction = Some(CompactionConfig {
+            chunk_segments: 8,
+            ..CompactionConfig::default()
+        });
+        let log = Log::new(store.clone(), path.clone(), options);
+        let writer = log.writer().await.unwrap();
+        for i in 0..40 {
+            writer.append(format!("record {i}")).await.unwrap();
+        }
+
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let chunks = list(&*store, &path, "chunks").await;
+            let segments = list(&*store, &path, "segments").await;
+            if chunks.len() == 5 && segments.len() <= 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "left {segments:?} and {chunks:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut reader = log.read_from(0);
+        for expected in 0..40 {
+            let record = (expected, format!("record {expected}"));
+            assert_eq!(next_data(&mut reader).await, record);
+        }
+
+        writer.trim_before(20).await.unwrap();
+        let mut trimmed = log.read_from(10);
+        let error = timeout(PATIENCE, trimmed.next()).await.unwrap().unwrap();
+        assert_eq!(error, Err(Error::Trimmed { trim_before: 20 }));
+        let mut live = log.read_from(20);
+        assert_eq!(next_data(&mut live).await, (20, "record 20".into()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_largest_record_round_trips_and_larger_ones_are_rejected() {
     for store in stores() {
         let log = Log::new(store, unique_path("largest-record"), fast_options());
@@ -287,7 +331,11 @@ async fn through_a_hang<T>(
 }
 
 async fn list_segments(store: &dyn ObjectStore, path: &Path) -> Vec<String> {
-    let prefix = path.clone().join("segments");
+    list(store, path, "segments").await
+}
+
+async fn list(store: &dyn ObjectStore, path: &Path, directory: &str) -> Vec<String> {
+    let prefix = path.clone().join(directory);
     let mut names: Vec<String> = store
         .list(Some(&prefix))
         .map(|meta| meta.unwrap().location.filename().unwrap().to_owned())

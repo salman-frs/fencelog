@@ -43,12 +43,15 @@ fn random_runs_keep_every_invariant() {
     let fenced = total(|r| r.fenced);
     let deleted = total(|r| r.segments_deleted);
     let delivered = total(|r| r.delivered);
+    let chunks = total(|r| r.chunks_written);
     println!(
-        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {} conflicts, {} timeouts, {} outages, {} failed trims",
+        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {chunks} chunks, {} chunks deleted, {} chunk conflicts, {} conflicts, {} timeouts, {} outages, {} failed trims",
         reports.len(),
         total(|r| r.claims),
         total(|r| r.contended),
         total(|r| r.segments_written),
+        total(|r| r.chunks_deleted),
+        total(|r| r.chunk_conflicts),
         total(|r| r.conflicts),
         total(|r| r.timeouts),
         total(|r| r.outages),
@@ -60,6 +63,9 @@ fn random_runs_keep_every_invariant() {
                 && delivered > 0
                 && fenced > 0
                 && deleted > 0
+                && chunks > 0
+                && total(|r| r.chunks_deleted) > 0
+                && total(|r| r.chunk_conflicts) > 0
                 && total(|r| r.timeouts) > 0
                 && total(|r| r.contended) > 0,
             "runs exercised too little"

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog_core::format::{MANIFEST_KEY, SEGMENT_HEADER_LEN};
+use fencelog_core::format::{CHUNK_HEADER_LEN, MANIFEST_KEY, SEGMENT_HEADER_LEN};
 use fencelog_core::{IoError, IoResult, Op, Response, Version};
 use object_store::path::Path;
 use object_store::{
@@ -58,12 +58,21 @@ impl Store {
             Op::PutSegment { segment, body } => {
                 self.put(&segment.key(), body, PutMode::Create).await
             }
-            Op::DeleteSegment { segment } => {
-                match self.inner.delete(&self.path(&segment.key())).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(Response::default()),
-                    Err(error) => Err(io_error(error)),
-                }
+            Op::DeleteSegment { segment } => self.delete(&segment.key()).await,
+            Op::GetChunkHeader { chunk } => {
+                let header = 0..CHUNK_HEADER_LEN as u64;
+                self.get(&chunk.key(), Some(header)).await
             }
+            Op::GetChunk { chunk } => self.get(&chunk.key(), None).await,
+            Op::PutChunk { chunk, body } => self.put(&chunk.key(), body, PutMode::Create).await,
+            Op::DeleteChunk { chunk } => self.delete(&chunk.key()).await,
+        }
+    }
+
+    async fn delete(&self, key: &str) -> IoResult {
+        match self.inner.delete(&self.path(key)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(Response::default()),
+            Err(error) => Err(io_error(error)),
         }
     }
 
