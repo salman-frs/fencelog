@@ -2,7 +2,7 @@
 
 ## Setup
 
-Install [rustup](https://rustup.rs), [just](https://github.com/casey/just), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The Rust version is pinned in [rust-toolchain.toml](rust-toolchain.toml). Conformance tests and benchmarks also need Docker with Compose.
+Install [rustup](https://rustup.rs), [just](https://github.com/casey/just), [cargo-nextest](https://nexte.st) and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). The Rust version is pinned in [rust-toolchain.toml](rust-toolchain.toml). Conformance tests and benchmarks also need Docker with Compose. The protocol model needs [Node.js](https://nodejs.org), and checking it with TLC also needs Java 21 or later.
 
 On macOS:
 
@@ -20,10 +20,25 @@ brew install just cargo-nextest cargo-deny
 | `just conformance` | Driver and store tests in memory and on the S3 and Azure Blob emulators |
 | `just conformance-s3`, `just conformance-azure` | The same on one emulator |
 | `just bench` | Append benchmark in memory and on each emulator |
+| `just spec-sim` | 10,000 random traces of each configuration of the protocol model |
+| `just spec-check` | Every reachable state of each configuration with TLC |
+| `just spec-check writers` | The same for one configuration |
 
-`just check` must pass before every commit. Changes to the format or protocol also update [spec/format.md](spec/format.md) and pass `just sim`.
+`just check` must pass before every commit. Changes to the format or protocol also update [spec/format.md](spec/format.md) and [spec/protocol.qnt](spec/protocol.qnt), and pass `just sim` and `just spec-check`.
 
-[CI](.github/workflows/ci.yml) runs `just check`, both conformance suites and 10,000 seeds on every pull request and every push to `main`. Each night it also runs a million new seeds and the benchmark, and adds the benchmark tables to the run summary.
+[CI](.github/workflows/ci.yml) runs `just check`, both conformance suites, 10,000 seeds and `just spec-sim` on every pull request and every push to `main`. Each night it also runs a million new seeds, `just spec-check` and the benchmark, and adds the benchmark tables to the run summary.
+
+## Protocol model
+
+[spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes multiply the state space, so only `writers` enables them.
+
+| Configuration | Appends of each writer session | Readers | Writes time out |
+|---|---|---|---|
+| `writers` | 1, 1 | 0 | Yes |
+| `readers` | 2, 1 | 1 | No |
+| `claims` | 1, 0, 0, 0 | 0 | No |
+
+On 6 cores, TLC checks `readers` in 5 minutes, `writers` in 11 and `claims` in an hour.
 
 ## Conformance
 

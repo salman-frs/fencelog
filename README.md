@@ -36,6 +36,7 @@ The store can be any [`object_store`](https://docs.rs/object_store) implementati
 ## Documentation
 
 - [Format and protocol](spec/format.md)
+- [Protocol model](spec/protocol.qnt)
 - [Contributing](CONTRIBUTING.md)
 
 ## License

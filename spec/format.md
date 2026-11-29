@@ -1,6 +1,6 @@
 # Format and protocol
 
-Format version 1. The reference implementation is [`fencelog-core`](../crates/fencelog-core).
+Format version 1. The reference implementation is [`fencelog-core`](../crates/fencelog-core), and [protocol.qnt](protocol.qnt) models it.
 
 ## Objects
 
@@ -104,3 +104,10 @@ A deleted slot can therefore only be written again by a failed claim's fence or 
 A failed claim's fence can still enter the live log: if the log was trimmed to its end and another failed claim refilled a deleted slot, the next one can fence the trim segment with a copied offset. The fence holds no records and its offset is never read, so the log is unchanged.
 
 Safety does not depend on timing. The grace period only gives slow readers time to finish trimmed segments.
+
+## Invariants
+
+1. Offsets are unique, increasing and without gaps.
+2. An acknowledged append stays in the log at its offset until it is trimmed.
+3. A fenced writer never commits or trims.
+4. Every reader sees a prefix of the same log.

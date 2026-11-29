@@ -22,6 +22,25 @@ deny:
 sim seeds="100000" first="0":
     FENCELOG_SIM_SEEDS={{seeds}} FENCELOG_SIM_FIRST_SEED={{first}} cargo test --release --locked -p fencelog-sim --test simulation -- --nocapture
 
+quint := "npx --yes @informalsystems/quint@0.35.0"
+spec_configs := "writers readers claims"
+
+# Simulates random traces of each configuration in spec/protocol.qnt.
+spec-sim samples="10000" configs=spec_configs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for config in {{configs}}; do
+        {{quint}} run --main="$config" --max-steps=60 --max-samples={{samples}} spec/protocol.qnt
+    done
+
+# Checks every reachable state of each configuration with TLC. Needs Java 21 or later.
+spec-check configs=spec_configs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for config in {{configs}}; do
+        {{quint}} verify --backend=tlc --main="$config" spec/protocol.qnt
+    done
+
 s3_emulator := "FENCELOG_STORE_URL=s3://fencelog AWS_ENDPOINT=http://127.0.0.1:8333 AWS_ALLOW_HTTP=true AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1"
 azure_emulator := "FENCELOG_STORE_URL=az://fencelog AZURE_STORAGE_USE_EMULATOR=true"
 
