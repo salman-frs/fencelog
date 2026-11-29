@@ -29,7 +29,11 @@ impl Default for RetryPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriterConfig {
-    /// A batch is written as soon as it holds this many record bytes.
+    /// Upper bound on the length of a segment. A batch is written as soon as it fills one, and
+    /// records that do not fit wait for the next. A larger record gets a segment of its own.
+    /// Values above [`MAX_SEGMENT_LEN`] count as [`MAX_SEGMENT_LEN`].
+    ///
+    /// [`MAX_SEGMENT_LEN`]: crate::format::MAX_SEGMENT_LEN
     pub max_batch_bytes: usize,
     /// A smaller batch is written once this long has passed since its first record and since
     /// the previous commit. Appenders that append again right after a commit then share one
@@ -46,7 +50,7 @@ pub struct WriterConfig {
 impl Default for WriterConfig {
     fn default() -> Self {
         WriterConfig {
-            max_batch_bytes: 1 << 20,
+            max_batch_bytes: 8 << 20,
             linger: Duration::from_millis(5),
             deletion_grace: Duration::from_secs(5 * 60),
             max_fence_attempts: 10,

@@ -36,7 +36,7 @@ struct Args {
     seconds: NonZeroU64,
     #[arg(long, default_value_t = 5)]
     linger_ms: u64,
-    #[arg(long, default_value_t = 1 << 20)]
+    #[arg(long, default_value_t = WriterConfig::default().max_batch_bytes)]
     max_batch_bytes: usize,
     /// Delay added to every store request, to model a store far away.
     #[arg(long, default_value_t = 0)]

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog_core::format::Segment;
+use fencelog_core::format::{RECORD_PREFIX_LEN, SEGMENT_HEADER_LEN, Segment};
 use fencelog_core::{
     Claim, Error, IoError, IoId, IoResult, LogId, Op, Reader, ReaderConfig, Request, SegmentHeader,
     SegmentId, Writer, WriterConfig, WriterEvent, WriterId,
@@ -546,4 +546,51 @@ fn appends_right_after_a_commit_join_the_batch_that_waited_for_it() {
     writer.handle_timeout(committed_at + linger);
     let (_, second) = segment_write(&mut writer);
     assert_eq!(second.records, [Bytes::from("r1"), Bytes::from("r2")]);
+}
+
+#[test]
+fn appends_behind_a_commit_are_split_at_max_batch_bytes() {
+    let small = |name: &'static str| Bytes::from_static(name.as_bytes());
+    let large = Bytes::from(vec![b'x'; 100]);
+    let max_batch_bytes = SEGMENT_HEADER_LEN + 2 * (RECORD_PREFIX_LEN + "r1".len());
+    let mut store = SimStore::default();
+    let mut claim = Claim::new(
+        WriterId(1),
+        LogId(1),
+        WriterConfig {
+            max_batch_bytes,
+            ..config()
+        },
+    );
+    settle(&mut claim, &mut store);
+    let mut writer = claim.poll_outcome().unwrap().unwrap();
+
+    writer.append(small("r0"), NOW).unwrap();
+    let (in_flight, _) = segment_write(&mut writer);
+    for record in [
+        small("r1"),
+        small("r2"),
+        small("r3"),
+        large.clone(),
+        small("r4"),
+    ] {
+        writer.append(record, NOW).unwrap();
+    }
+    writer.handle_io(in_flight.id, store.apply(&in_flight.op), NOW);
+
+    let mut segments = Vec::new();
+    while writer.durable_offset() < 6 {
+        let (request, segment) = segment_write(&mut writer);
+        writer.handle_io(request.id, store.apply(&request.op), NOW);
+        segments.push(segment.records);
+    }
+    assert_eq!(
+        segments,
+        [
+            vec![small("r1"), small("r2")],
+            vec![small("r3")],
+            vec![large],
+            vec![small("r4")],
+        ]
+    );
 }

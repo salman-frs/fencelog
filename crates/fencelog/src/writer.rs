@@ -55,7 +55,8 @@ impl Writer {
     /// Appends a record and returns its offset once it is durable.
     ///
     /// Concurrent appends are committed together in one segment. A record whose future is
-    /// dropped may still be written.
+    /// dropped may still be written. Fails with [`Error::InvalidArgument`] if the record is
+    /// larger than [`MAX_RECORD_LEN`](crate::MAX_RECORD_LEN).
     pub async fn append(&self, record: impl Into<Bytes>) -> Result<u64> {
         let (done, result) = oneshot::channel();
         let record = record.into();

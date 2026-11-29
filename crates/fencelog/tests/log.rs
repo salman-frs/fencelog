@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fencelog::{Error, Log, Options, Reader, WriterConfig};
+use bytes::Bytes;
+use fencelog::{Error, Log, MAX_RECORD_LEN, Options, Reader, WriterConfig};
 use futures::StreamExt;
 use futures::future::join_all;
 use object_store::ObjectStore;
@@ -182,6 +183,29 @@ async fn trimmed_records_are_rejected_and_their_segments_deleted() {
             assert!(tokio::time::Instant::now() < deadline, "left {segments:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_largest_record_round_trips_and_larger_ones_are_rejected() {
+    for store in stores() {
+        let log = Log::new(store, unique_path("largest-record"), fast_options());
+        let writer = log.writer().await.unwrap();
+
+        let too_large = Bytes::from(vec![b'x'; MAX_RECORD_LEN + 1]);
+        assert!(matches!(
+            writer.append(too_large).await,
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let largest = Bytes::from(vec![b'x'; MAX_RECORD_LEN]);
+        let offset = writer.append(largest.clone()).await.unwrap();
+        let record = timeout(PATIENCE, log.read_from(offset).next())
+            .await
+            .expect("record arrives in time")
+            .expect("reader keeps going")
+            .expect("record is readable");
+        assert_eq!(record.data, largest);
     }
 }
 
