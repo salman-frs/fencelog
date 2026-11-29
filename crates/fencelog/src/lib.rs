@@ -2,7 +2,8 @@
 //!
 //! A [`Log`] turns a prefix in any [`ObjectStore`] with conditional writes into an append-only
 //! log with one writer at a time and any number of readers. Claiming a [`Writer`] fences the
-//! previous one.
+//! previous one. The writer compacts runs of small segments into chunks in the background, so
+//! that reading a long log from the start takes few requests.
 //!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
@@ -35,7 +36,7 @@ use std::time::Duration;
 
 pub use fencelog_core::format::MAX_RECORD_LEN;
 use fencelog_core::{Claim, LogId, WriterId};
-pub use fencelog_core::{Error, ReaderConfig, Record, RetryPolicy, WriterConfig};
+pub use fencelog_core::{CompactionConfig, Error, ReaderConfig, Record, RetryPolicy, WriterConfig};
 use object_store::ObjectStore;
 use object_store::path::Path;
 

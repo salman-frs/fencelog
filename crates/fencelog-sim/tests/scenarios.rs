@@ -5,8 +5,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use fencelog_core::format::{RECORD_PREFIX_LEN, SEGMENT_HEADER_LEN, Segment};
 use fencelog_core::{
-    Claim, Error, IoError, IoId, IoResult, LogId, Op, Reader, ReaderConfig, Request, SegmentHeader,
-    SegmentId, Writer, WriterConfig, WriterEvent, WriterId,
+    ChunkId, Claim, CompactionConfig, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader,
+    ReaderConfig, Request, RetryPolicy, SegmentHeader, SegmentId, Writer, WriterConfig,
+    WriterEvent, WriterId,
 };
 use fencelog_sim::SimStore;
 
@@ -64,9 +65,24 @@ fn config() -> WriterConfig {
     }
 }
 
+/// Compacts every `chunk_segments` segments.
+fn compacting(chunk_segments: u64) -> WriterConfig {
+    WriterConfig {
+        compaction: Some(CompactionConfig {
+            chunk_segments,
+            ..CompactionConfig::default()
+        }),
+        ..config()
+    }
+}
+
 /// Claims the log, creating it with `LogId(id)` if needed.
 fn claim(store: &mut SimStore, id: u128) -> Writer {
-    let mut claim = Claim::new(WriterId(id), LogId(id), config());
+    claim_with(store, id, config())
+}
+
+fn claim_with(store: &mut SimStore, id: u128, config: WriterConfig) -> Writer {
+    let mut claim = Claim::new(WriterId(id), LogId(id), config);
     settle(&mut claim, store);
     claim
         .poll_outcome()
@@ -127,7 +143,7 @@ fn run(
     store: &mut SimStore,
     mut now: Duration,
     until: Duration,
-    respond: impl Fn(&mut SimStore, &Op) -> IoResult,
+    mut respond: impl FnMut(&mut SimStore, &Op) -> IoResult,
 ) -> Duration {
     loop {
         while let Some(request) = writer.poll_request() {
@@ -593,4 +609,199 @@ fn appends_behind_a_commit_are_split_at_max_batch_bytes() {
             vec![small("r4")],
         ]
     );
+}
+
+fn manifest(store: &mut SimStore) -> Manifest {
+    Manifest::decode(&store.apply(&Op::GetManifest).unwrap().body).unwrap()
+}
+
+fn chunk_exists(store: &mut SimStore, chunk: u64) -> bool {
+    let op = Op::GetChunkHeader {
+        chunk: ChunkId(chunk),
+    };
+    store.apply(&op).is_ok()
+}
+
+/// Reads from `offset` until the reader waits, and returns the records and the store requests.
+fn read_all(store: &mut SimStore, reader: &mut Reader) -> (Vec<(u64, Bytes)>, Vec<Op>) {
+    let mut records = Vec::new();
+    let mut ops = Vec::new();
+    loop {
+        while let Some(record) = reader.poll_record() {
+            let record = record.expect("readable");
+            records.push((record.offset, record.data));
+        }
+        let Some(request) = reader.poll_request() else {
+            return (records, ops);
+        };
+        ops.push(request.op.clone());
+        execute(reader, store, request);
+    }
+}
+
+fn records(names: &[&'static str]) -> Vec<(u64, Bytes)> {
+    (0..)
+        .zip(names.iter().map(|name| Bytes::from_static(name.as_bytes())))
+        .collect()
+}
+
+#[test]
+fn writer_adopts_the_chunk_that_a_crashed_writer_created() {
+    let mut store = SimStore::default();
+    let mut crashed = claim_with(&mut store, 1, compacting(2));
+    crashed.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    loop {
+        let request = crashed.poll_request().expect("the writer compacts");
+        let is_chunk_write = matches!(request.op, Op::PutChunk { .. });
+        execute(&mut crashed, &mut store, request);
+        if is_chunk_write {
+            break;
+        }
+    }
+    assert!(
+        chunk_exists(&mut store, 1),
+        "chunk 1 replaces segments 1 and 2"
+    );
+    assert_eq!(
+        manifest(&mut store).next_chunk,
+        ChunkId(1),
+        "it crashed first"
+    );
+
+    let mut writer = claim_with(&mut store, 2, compacting(4));
+    append(&mut writer, &mut store, "r1");
+    let manifest = manifest(&mut store);
+    assert_eq!(
+        (manifest.next_chunk, manifest.segment_floor),
+        (ChunkId(2), SegmentId(3)),
+        "the writer adopted the crashed writer's chunk instead of its own"
+    );
+
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    let (read, _) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&["r0", "r1"]));
+}
+
+#[test]
+fn trim_past_the_chunks_leaves_a_late_chunk_write_unread() {
+    let mut store = SimStore::default();
+    let one_attempt = WriterConfig {
+        retry: RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        },
+        ..compacting(2)
+    };
+    let mut writer = claim_with(&mut store, 1, one_attempt);
+    writer.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    let mut late_chunk_write = None;
+    let chunk_writes_time_out = |store: &mut SimStore, op: &Op| match op {
+        Op::PutChunk { .. } => {
+            late_chunk_write.get_or_insert_with(|| op.clone());
+            Err(IoError::Unavailable("timed out".into()))
+        }
+        _ => store.apply(op),
+    };
+    let now = run(&mut writer, &mut store, NOW, NOW, chunk_writes_time_out);
+
+    writer.trim_before(1, now).unwrap();
+    let now = run(&mut writer, &mut store, now, now + OUTAGE, store_answers);
+    let manifest = manifest(&mut store);
+    assert_eq!(
+        (manifest.chunk_floor, manifest.next_chunk),
+        (ChunkId(2), ChunkId(2)),
+        "the new segment floor took a new chunk number"
+    );
+    assert!(!chunk_exists(&mut store, 1));
+    store.apply(&late_chunk_write.unwrap()).unwrap();
+
+    writer.append(Bytes::from_static(b"r1"), now).unwrap();
+    writer.append(Bytes::from_static(b"r2"), now).unwrap();
+    run(&mut writer, &mut store, now, now + OUTAGE, store_answers);
+    assert!(
+        events(&mut writer)
+            .iter()
+            .all(|event| !matches!(event, WriterEvent::Stopped(_))),
+        "the late chunk did not stop the writer"
+    );
+    assert!(chunk_exists(&mut store, 2), "compaction continued");
+
+    let mut reader = Reader::new(1, ReaderConfig::default());
+    let (read, _) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&["r0", "r1", "r2"])[1..]);
+}
+
+#[test]
+fn cold_reader_reads_each_chunk_once_and_then_the_newest_segments() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(4));
+    let names = [
+        "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11",
+    ];
+    for name in names {
+        append(&mut writer, &mut store, name);
+    }
+    let manifest = manifest(&mut store);
+    assert_eq!(
+        manifest.next_chunk,
+        ChunkId(4),
+        "three chunks of four segments"
+    );
+    assert!(!exists(&mut store, 2), "compacted segments were deleted");
+
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    let (read, ops) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&names));
+    let count = |kind: fn(&Op) -> bool| ops.iter().filter(|op| kind(op)).count();
+    assert_eq!(count(|op| matches!(op, Op::GetChunk { .. })), 3);
+    assert_eq!(
+        count(|op| matches!(op, Op::GetSegment { .. })),
+        2,
+        "{ops:?}"
+    );
+}
+
+#[test]
+fn reader_that_falls_behind_compaction_continues_from_chunks() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(3));
+    append(&mut writer, &mut store, "r0");
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    let (read, _) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&["r0"]));
+
+    append(&mut writer, &mut store, "r1");
+    assert!(
+        !exists(&mut store, 3),
+        "r1 was compacted and its segment deleted"
+    );
+    append(&mut writer, &mut store, "r2");
+
+    let mut read = Vec::new();
+    let mut now = NOW;
+    while read.len() < 2 {
+        now += Duration::from_secs(1);
+        reader.handle_timeout(now);
+        read.extend(read_all(&mut store, &mut reader).0);
+    }
+    assert_eq!(read, records(&["r0", "r1", "r2"])[1..]);
+}
+
+#[test]
+fn reader_seeks_again_when_a_trim_collects_the_chunk_it_probes() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(2));
+    for name in ["r0", "r1", "r2"] {
+        append(&mut writer, &mut store, name);
+    }
+    assert_eq!(manifest(&mut store).next_chunk, ChunkId(3));
+
+    let mut reader = Reader::new(1, ReaderConfig::default());
+    let manifest_read = reader.poll_request().unwrap();
+    execute(&mut reader, &mut store, manifest_read);
+    trim(&mut writer, &mut store, 1);
+    assert!(!chunk_exists(&mut store, 1), "the trim collected chunk 1");
+
+    let (read, _) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&["r0", "r1", "r2"])[1..]);
 }

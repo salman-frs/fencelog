@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::format::SegmentId;
+use crate::format::{ChunkId, SegmentId};
 use crate::{Error, RetryPolicy};
 
 /// Identifies a request so that its result can be routed back with `handle_io`.
@@ -41,6 +41,22 @@ pub enum Op {
     /// Deleting a missing segment succeeds.
     DeleteSegment {
         segment: SegmentId,
+    },
+    /// Reads the first [`crate::format::CHUNK_HEADER_LEN`] bytes of a chunk.
+    GetChunkHeader {
+        chunk: ChunkId,
+    },
+    GetChunk {
+        chunk: ChunkId,
+    },
+    /// Creates a chunk only if it does not exist.
+    PutChunk {
+        chunk: ChunkId,
+        body: Bytes,
+    },
+    /// Deleting a missing chunk succeeds.
+    DeleteChunk {
+        chunk: ChunkId,
     },
 }
 

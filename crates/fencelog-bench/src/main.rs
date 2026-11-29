@@ -1,5 +1,5 @@
 //! Measures append latency, throughput and store requests of one writer at each concurrency
-//! level, and prints a Markdown table.
+//! level, then reads each log back from the start, and prints a Markdown table.
 
 mod counting;
 mod latency;
@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use clap::Parser;
-use fencelog::{Log, Options, WriterConfig};
+use fencelog::{CompactionConfig, Log, Options, WriterConfig};
+use futures::StreamExt;
 use futures::future::join_all;
 use object_store::path::Path;
 use object_store::{ObjectStore, parse_url_opts};
@@ -38,6 +39,9 @@ struct Args {
     linger_ms: u64,
     #[arg(long, default_value_t = WriterConfig::default().max_batch_bytes)]
     max_batch_bytes: usize,
+    /// Segments per chunk. 0 turns compaction off.
+    #[arg(long, default_value_t = CompactionConfig::default().chunk_segments)]
+    chunk_segments: u64,
     /// Delay added to every store request, to model a store far away.
     #[arg(long, default_value_t = 0)]
     added_latency_ms: u64,
@@ -47,6 +51,12 @@ struct Measurement {
     concurrency: usize,
     elapsed: Duration,
     sorted_latencies: Vec<Duration>,
+    requests: Requests,
+    read_back: ReadBack,
+}
+
+struct ReadBack {
+    elapsed: Duration,
     requests: Requests,
 }
 
@@ -59,10 +69,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         store = Arc::new(LatencyStore::new(store, latency));
     }
     let store = Arc::new(CountingStore::new(store));
+    let compaction = (args.chunk_segments > 0).then(|| CompactionConfig {
+        chunk_segments: args.chunk_segments,
+        ..CompactionConfig::default()
+    });
     let options = Options {
         writer: WriterConfig {
             linger: Duration::from_millis(args.linger_ms),
             max_batch_bytes: args.max_batch_bytes,
+            compaction,
             ..WriterConfig::default()
         },
         ..Options::default()
@@ -72,18 +87,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let duration = Duration::from_secs(args.seconds.get());
 
     println!(
-        "Store `{}` with {} ms added latency, {} byte records, batches of up to {} bytes, {} ms linger, {} s per level.\n",
+        "Store `{}` with {} ms added latency, {} byte records, batches of up to {} bytes, {} ms linger, {} segments per chunk, {} s per level.\n",
         args.store,
         args.added_latency_ms,
         args.record_bytes,
         args.max_batch_bytes,
         args.linger_ms,
+        args.chunk_segments,
         args.seconds
     );
     println!(
-        "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends |"
+        "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends | Reads/s from the start | GETs per 1M reads |"
     );
-    println!("|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (level, concurrency) in args.concurrency.into_iter().enumerate() {
         let concurrency = concurrency.get();
         let log = Log::new(
@@ -145,11 +161,29 @@ async fn measure(
         latencies.extend(appender.expect("appender does not panic")?);
     }
     let elapsed = started.elapsed();
+    let requests = store.requests() - before;
+    drop(writer);
     latencies.sort_unstable();
+    let read_back = read_back(log, store, latencies.len()).await?;
     Ok(Measurement {
         concurrency,
         elapsed,
         sorted_latencies: latencies,
+        requests,
+        read_back,
+    })
+}
+
+/// Reads the first `records` records of the log, as a reader that recovers from it would.
+async fn read_back(log: &Log, store: &CountingStore, records: usize) -> fencelog::Result<ReadBack> {
+    let before = store.requests();
+    let started = Instant::now();
+    let mut reader = log.read_from(0).take(records);
+    while let Some(record) = reader.next().await {
+        record?;
+    }
+    Ok(ReadBack {
+        elapsed: started.elapsed(),
         requests: store.requests() - before,
     })
 }
@@ -159,8 +193,9 @@ fn row(measurement: &Measurement, record_bytes: usize) -> String {
     let appends = latencies.len() as f64;
     let seconds = measurement.elapsed.as_secs_f64();
     let per_million_appends = |requests: u64| requests as f64 * 1e6 / appends;
+    let read_back = &measurement.read_back;
     format!(
-        "| {} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} |",
+        "| {} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.0} | {:.0} |",
         measurement.concurrency,
         appends / seconds,
         appends * record_bytes as f64 / seconds / (1 << 20) as f64,
@@ -169,6 +204,8 @@ fn row(measurement: &Measurement, record_bytes: usize) -> String {
         millis(percentile(latencies, 1.0)),
         per_million_appends(measurement.requests.puts),
         per_million_appends(measurement.requests.gets),
+        appends / read_back.elapsed.as_secs_f64(),
+        per_million_appends(read_back.requests.gets),
     )
 }
 

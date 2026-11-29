@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::time::Duration;
 
 use bytes::Bytes;
+use fencelog_core::format::{Chunk, MAX_SEGMENT_LEN, Segment};
 use fencelog_core::{
-    Claim, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader, ReaderConfig, Record,
-    Request, RetryPolicy, SegmentHeader, SegmentId, WriterConfig, WriterId,
+    ChunkId, Claim, CompactionConfig, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader,
+    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, WriterConfig, WriterId,
 };
 
 use crate::Report;
@@ -22,6 +23,8 @@ const FINISH_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Knobs drawn from the seed, so that different seeds stress different regions.
 struct Params {
     writer: WriterConfig,
+    /// Each writer session takes one of these, so that sessions can build different chunks.
+    compactions: Vec<Option<CompactionConfig>>,
     reader: ReaderConfig,
     fault_rate: f64,
     slow_rate: f64,
@@ -55,8 +58,17 @@ impl Params {
                 linger: rng.millis(0, 20),
                 deletion_grace: rng.millis(0, 2000),
                 max_fence_attempts: rng.between(1, 10) as u32,
+                compaction: None,
                 retry: retry.clone(),
             },
+            compactions: (0..rng.between(1, 3))
+                .map(|_| {
+                    rng.chance(0.8).then(|| CompactionConfig {
+                        chunk_segments: rng.between(1, 8),
+                        max_chunk_bytes: rng.between(16, 4096) as usize,
+                    })
+                })
+                .collect(),
             reader: ReaderConfig {
                 min_poll_delay: rng.millis(1, 10),
                 max_poll_delay: rng.millis(10, 300),
@@ -143,10 +155,13 @@ impl Eq for Scheduled {}
 pub(crate) struct History {
     pub(crate) acked: BTreeMap<u64, Bytes>,
     pub(crate) observed: BTreeMap<u64, Bytes>,
+    /// Every record that any chunk ever held, by offset.
+    pub(crate) compacted: BTreeMap<u64, Bytes>,
     /// First body created in each slot.
     pub(crate) created: BTreeMap<SegmentId, Bytes>,
     /// Slots that were deleted at least once.
-    pub(crate) deleted: BTreeSet<SegmentId>,
+    pub(crate) deleted_segments: BTreeSet<SegmentId>,
+    pub(crate) deleted_chunks: BTreeSet<ChunkId>,
 }
 
 pub(crate) struct World {
@@ -271,7 +286,10 @@ impl World {
     }
 
     fn apply(&mut self, actor: usize, id: IoId, op: Op) -> Result<(), String> {
-        let is_put = matches!(op, Op::PutManifest { .. } | Op::PutSegment { .. });
+        let is_put = matches!(
+            op,
+            Op::PutManifest { .. } | Op::PutSegment { .. } | Op::PutChunk { .. }
+        );
         let fault =
             self.chaos && (self.now < self.outage_until || self.rng.chance(self.params.fault_rate));
         let result = match (fault, self.rng.below(3)) {
@@ -325,14 +343,66 @@ impl World {
             }
             (Op::DeleteSegment { segment }, Ok(_)) => {
                 self.report.segments_deleted += 1;
-                self.history.deleted.insert(*segment);
+                self.history.deleted_segments.insert(*segment);
+            }
+            (Op::PutChunk { chunk, body }, Ok(_)) => {
+                self.report.chunks_written += 1;
+                self.check_created_chunk(*chunk, body)?;
+            }
+            (Op::DeleteChunk { chunk }, Ok(_)) => {
+                self.report.chunks_deleted += 1;
+                self.history.deleted_chunks.insert(*chunk);
             }
             (Op::PutManifest { .. } | Op::PutSegment { .. }, Err(IoError::Conflict)) => {
                 self.report.conflicts += 1;
             }
+            (Op::PutChunk { .. }, Err(IoError::Conflict)) => self.report.chunk_conflicts += 1,
             _ => {}
         }
         Ok(())
+    }
+
+    /// A chunk is never created among the live chunks, holds only records that agree with what
+    /// clients saw, and stays within the configured bounds unless it holds a single segment.
+    fn check_created_chunk(&mut self, slot: ChunkId, body: &Bytes) -> Result<(), String> {
+        let manifest = self
+            .store_manifest()
+            .ok_or("a chunk was written before the log")?;
+        if manifest.chunk_floor <= slot && slot < manifest.next_chunk {
+            return Err(format!("chunk {slot} was created among the live chunks"));
+        }
+        let chunk = Chunk::decode(body.clone()).map_err(|e| e.to_string())?;
+        let header = &chunk.header;
+        for (offset, payload) in (header.first_offset..).zip(&chunk.records) {
+            agree(&self.history.acked, offset, payload, "compacted")?;
+            agree(&self.history.observed, offset, payload, "compacted")?;
+            agree(&self.history.compacted, offset, payload, "compacted")?;
+            self.history.compacted.insert(offset, payload.clone());
+        }
+        let compactions = self.params.compactions.iter().flatten();
+        let chunk_segments = compactions.clone().map(|c| c.chunk_segments).max();
+        let max_chunk_bytes = compactions.map(|c| c.max_chunk_bytes).max();
+        let (Some(chunk_segments), Some(max_chunk_bytes)) = (chunk_segments, max_chunk_bytes)
+        else {
+            return Err("a chunk was written without compaction".into());
+        };
+        let span = header.end_segment.0 - header.first_segment.0;
+        if span > chunk_segments {
+            return Err(format!("chunk {slot} replaces {span} segments"));
+        }
+        if body.len() > max_chunk_bytes.min(MAX_SEGMENT_LEN) && !self.holds_one_segment(&chunk) {
+            return Err(format!("chunk {slot} has {} bytes", body.len()));
+        }
+        Ok(())
+    }
+
+    fn holds_one_segment(&self, chunk: &Chunk) -> bool {
+        let header = &chunk.header;
+        self.history
+            .created
+            .range(header.first_segment..header.end_segment)
+            .filter_map(|(_, body)| Segment::decode(body.clone()).ok())
+            .any(|segment| segment.records == chunk.records)
     }
 
     fn paused_until(&self, actor: usize) -> Option<Duration> {
@@ -402,10 +472,16 @@ impl World {
     }
 
     fn spawn_writer(&mut self) -> usize {
+        let compactions = &self.params.compactions;
+        let compaction = compactions[self.rng.below(compactions.len() as u64) as usize].clone();
+        let config = WriterConfig {
+            compaction,
+            ..self.params.writer.clone()
+        };
         let claim = Claim::new(
             WriterId(self.rng.next_u128()),
             LogId(self.rng.next_u128()),
-            self.params.writer.clone(),
+            config,
         );
         let name = format!("w{}", self.actors.len());
         self.actors.push(Actor::claiming(name, claim));
@@ -521,6 +597,7 @@ impl World {
                     ));
                 }
                 agree(&self.history.observed, offset, &payload, "acknowledged")?;
+                agree(&self.history.compacted, offset, &payload, "acknowledged")?;
             }
             Observation::Delivered(record) => {
                 let actor = &mut self.actors[index];
@@ -534,6 +611,12 @@ impl World {
                 self.report.delivered += 1;
                 agree(
                     &self.history.acked,
+                    record.offset,
+                    &record.data,
+                    "delivered",
+                )?;
+                agree(
+                    &self.history.compacted,
                     record.offset,
                     &record.data,
                     "delivered",

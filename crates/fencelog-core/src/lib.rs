@@ -7,7 +7,8 @@
 //! the driver must fail a request with [`IoError::Unavailable`] once it takes too long.
 //!
 //! - [`Claim`] takes ownership of a log and turns into a [`Writer`].
-//! - [`Writer`] appends records, trims the log and deletes trimmed segments.
+//! - [`Writer`] appends records, trims the log, compacts segments into chunks and deletes what
+//!   is trimmed or compacted.
 //! - [`Reader`] reads records from an offset and follows the tail.
 
 mod claim;
@@ -20,9 +21,9 @@ mod search;
 mod writer;
 
 pub use claim::Claim;
-pub use config::{ReaderConfig, RetryPolicy, WriterConfig};
+pub use config::{CompactionConfig, ReaderConfig, RetryPolicy, WriterConfig};
 pub use error::Error;
-pub use format::{LogId, Manifest, SegmentHeader, SegmentId, WriterId};
+pub use format::{ChunkHeader, ChunkId, LogId, Manifest, SegmentHeader, SegmentId, WriterId};
 pub use io::{IoError, IoId, IoResult, Op, Request, Response, Version};
 pub use reader::{Reader, Record};
 pub use writer::{Writer, WriterEvent};

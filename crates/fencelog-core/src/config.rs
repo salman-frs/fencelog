@@ -44,7 +44,32 @@ pub struct WriterConfig {
     /// A claim fails with [`Error::Contended`](crate::Error::Contended) once this many of its
     /// fence writes found the slot taken, which keeps happening while an earlier writer commits.
     pub max_fence_attempts: u32,
+    /// Merges runs of segments into chunks, so that reading a long log takes fewer requests.
+    /// `None` turns compaction off.
+    pub compaction: Option<CompactionConfig>,
     pub retry: RetryPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionConfig {
+    /// Compaction starts once this many segments follow the last chunk, and a chunk replaces at
+    /// most this many.
+    pub chunk_segments: u64,
+    /// Upper bound on the length of a chunk. A segment that does not fit starts the next chunk,
+    /// and a larger segment gets a chunk of its own. Values above [`MAX_SEGMENT_LEN`] count as
+    /// [`MAX_SEGMENT_LEN`].
+    ///
+    /// [`MAX_SEGMENT_LEN`]: crate::format::MAX_SEGMENT_LEN
+    pub max_chunk_bytes: usize,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        CompactionConfig {
+            chunk_segments: 1024,
+            max_chunk_bytes: 16 << 20,
+        }
+    }
 }
 
 impl Default for WriterConfig {
@@ -54,6 +79,7 @@ impl Default for WriterConfig {
             linger: Duration::from_millis(5),
             deletion_grace: Duration::from_secs(5 * 60),
             max_fence_attempts: 10,
+            compaction: Some(CompactionConfig::default()),
             retry: RetryPolicy::default(),
         }
     }

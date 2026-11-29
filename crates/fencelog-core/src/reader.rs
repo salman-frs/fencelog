@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::format::{LogId, Manifest, Segment, SegmentHeader, SegmentId};
+use crate::format::{
+    Chunk, ChunkHeader, ChunkId, LogId, Manifest, Segment, SegmentHeader, SegmentId,
+};
 use crate::io::{
     Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, earliest, unexpected,
 };
-use crate::search::SegmentSearch;
+use crate::search::Search;
 use crate::{Error, ReaderConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +19,10 @@ pub struct Record {
 }
 
 /// Reads records in offset order from a starting offset and then follows the tail.
+///
+/// Records below the manifest's `compacted_before` are read from chunks, and the rest from
+/// segments. After the last chunk the manifest listed, the reader reads it again, since
+/// compaction may have replaced the segments that follow with more chunks.
 ///
 /// The next request is only issued once every delivered record has been taken with
 /// [`Reader::poll_record`], so a slow consumer slows down reading.
@@ -39,7 +45,12 @@ enum State {
     WaitForManifest {
         until: Duration,
     },
-    Seek(SegmentSearch),
+    SeekChunk(Search<ChunkHeader>),
+    ReadChunk {
+        chunk: ChunkId,
+        expected_first: Option<u64>,
+    },
+    Seek(Search<SegmentHeader>),
     Read {
         segment: SegmentId,
         expected_first: Option<u64>,
@@ -54,8 +65,18 @@ enum State {
 
 enum Purpose {
     Open,
+    /// The reader read every chunk the manifest listed, and `chunk` comes next.
+    MoreChunks {
+        chunk: ChunkId,
+        expected_first: Option<u64>,
+    },
+    /// `chunk` is missing or does not continue the previous chunk, which only a trim explains.
+    /// A seek that started from an older manifest may also probe a chunk below the floor.
+    RecheckChunk {
+        chunk: ChunkId,
+    },
     /// The reader is waiting at `segment`, or found that `segment` does not continue the
-    /// previous one. Either can mean that a trim deleted segments under it.
+    /// previous one. Either can mean that a trim or compaction deleted segments under it.
     Recheck {
         segment: SegmentId,
         expected_first: Option<u64>,
@@ -153,6 +174,10 @@ impl Reader {
     fn next_op(&self) -> Option<Op> {
         match &self.state {
             State::ReadManifest(_) => Some(Op::GetManifest),
+            State::SeekChunk(search) => Some(Op::GetChunkHeader {
+                chunk: search.probe().expect("search is running"),
+            }),
+            State::ReadChunk { chunk, .. } => Some(Op::GetChunk { chunk: *chunk }),
             State::Seek(search) => Some(Op::GetSegmentHeader {
                 segment: search.probe().expect("search is running"),
             }),
@@ -174,6 +199,43 @@ impl Reader {
                     until: now.saturating_add(self.next_poll_delay()),
                 };
             }
+            (State::SeekChunk(mut search), result) => {
+                let chunk = search.probe().expect("search is running");
+                let header = match result {
+                    Ok(response) => {
+                        ChunkHeader::decode_checked(&response.body, self.log_id(), chunk)?
+                    }
+                    Err(IoError::NotFound) => {
+                        self.state = State::ReadManifest(Purpose::RecheckChunk { chunk });
+                        return Ok(());
+                    }
+                    Err(error) => return Err(unexpected(error)),
+                };
+                search.observe(chunk, Some(header));
+                self.state = match search.found() {
+                    Some(found) if found.at == self.next_chunk() => {
+                        return Err(Error::Corrupt(format!(
+                            "no chunk holds offset {}",
+                            self.position
+                        )));
+                    }
+                    Some(found) => State::ReadChunk {
+                        chunk: found.at,
+                        expected_first: found.previous.map(|h| h.end_offset()),
+                    },
+                    None => State::SeekChunk(search),
+                };
+            }
+            (
+                State::ReadChunk {
+                    chunk,
+                    expected_first,
+                },
+                Ok(response),
+            ) => self.deliver_chunk(chunk, expected_first, response.body)?,
+            (State::ReadChunk { chunk, .. }, Err(IoError::NotFound)) => {
+                self.state = State::ReadManifest(Purpose::RecheckChunk { chunk });
+            }
             (State::Seek(mut search), result) => {
                 let segment = search.probe().expect("search is running");
                 let header = match result {
@@ -188,7 +250,7 @@ impl Reader {
                 search.observe(segment, header);
                 self.state = match search.found() {
                     Some(found) => State::Read {
-                        segment: found.segment,
+                        segment: found.at,
                         expected_first: found.previous.map(|h| h.end_offset()),
                     },
                     None => State::Seek(search),
@@ -226,10 +288,25 @@ impl Reader {
                 trim_before: manifest.trim_before,
             });
         }
-        let seek = State::Seek(SegmentSearch::offset(manifest.trim_segment, self.position));
         match purpose {
-            Purpose::Open => Ok(seek),
-            Purpose::Recheck { segment, .. } if segment <= manifest.trim_segment => Ok(seek),
+            Purpose::Open => Ok(self.seek(manifest)),
+            Purpose::MoreChunks {
+                chunk,
+                expected_first,
+            } if chunk < manifest.next_chunk => Ok(State::ReadChunk {
+                chunk,
+                expected_first,
+            }),
+            Purpose::MoreChunks { .. } => Ok(self.seek(manifest)),
+            Purpose::RecheckChunk { chunk } if chunk < manifest.chunk_floor => {
+                Ok(self.seek(manifest))
+            }
+            Purpose::RecheckChunk { chunk } => Err(Error::Corrupt(format!(
+                "chunk {chunk} is missing or does not continue the chunk before it"
+            ))),
+            Purpose::Recheck { segment, .. } if segment <= manifest.segment_floor => {
+                Ok(self.seek(manifest))
+            }
             Purpose::Recheck {
                 discontinuous: true,
                 segment,
@@ -246,6 +323,50 @@ impl Reader {
                 expected_first,
             }),
         }
+    }
+
+    fn seek(&self, manifest: &Manifest) -> State {
+        if self.position < manifest.compacted_before {
+            let search =
+                Search::offset_below(manifest.chunk_floor, manifest.next_chunk, self.position);
+            State::SeekChunk(search)
+        } else {
+            State::Seek(Search::offset(manifest.segment_floor, self.position))
+        }
+    }
+
+    fn deliver_chunk(
+        &mut self,
+        chunk: ChunkId,
+        expected_first: Option<u64>,
+        body: Bytes,
+    ) -> Result<(), Error> {
+        let Chunk { header, records } = Chunk::decode(body)?;
+        header.check_identity(self.log_id(), chunk)?;
+        self.poll_delay = self.config.min_poll_delay;
+        let mut expected_next = expected_first;
+        if header.record_count > 0 {
+            let leaves_gap = header.first_offset > self.position;
+            if leaves_gap || expected_first.is_some_and(|e| e != header.first_offset) {
+                self.state = State::ReadManifest(Purpose::RecheckChunk { chunk });
+                return Ok(());
+            }
+            self.take(header.first_offset, records);
+            expected_next = Some(header.end_offset());
+        }
+        let next = chunk.next();
+        self.state = if next < self.next_chunk() {
+            State::ReadChunk {
+                chunk: next,
+                expected_first: expected_next,
+            }
+        } else {
+            State::ReadManifest(Purpose::MoreChunks {
+                chunk: next,
+                expected_first: expected_next,
+            })
+        };
+        Ok(())
     }
 
     fn deliver(
@@ -274,17 +395,24 @@ impl Reader {
             });
             return Ok(());
         }
-        for (offset, data) in (header.first_offset..header.end_offset()).zip(records) {
-            if offset >= self.position {
-                self.records.push_back(Record { offset, data });
-            }
-        }
-        self.position = self.position.max(header.end_offset());
+        self.take(header.first_offset, records);
         self.state = State::Read {
             segment: segment.next(),
             expected_first: Some(header.end_offset()),
         };
         Ok(())
+    }
+
+    /// Queues the records from the reader's position on, where `records` start at `first_offset`.
+    fn take(&mut self, first_offset: u64, records: Vec<Bytes>) {
+        let mut offset = first_offset;
+        for data in records {
+            if offset >= self.position {
+                self.records.push_back(Record { offset, data });
+            }
+            offset += 1;
+        }
+        self.position = self.position.max(offset);
     }
 
     fn next_poll_delay(&mut self) -> Duration {
@@ -294,9 +422,16 @@ impl Reader {
     }
 
     fn log_id(&self) -> LogId {
+        self.read_manifest().log_id
+    }
+
+    fn next_chunk(&self) -> ChunkId {
+        self.read_manifest().next_chunk
+    }
+
+    fn read_manifest(&self) -> &Manifest {
         self.manifest
             .as_ref()
-            .expect("the manifest is read before any segment")
-            .log_id
+            .expect("the manifest is read before any segment or chunk")
     }
 }

@@ -30,15 +30,17 @@ brew install just cargo-nextest cargo-deny
 
 ## Protocol model
 
-[spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes multiply the state space, so only `writers` enables them.
+[spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. Compaction may replace any run of segments that starts at the segment floor, which covers every chunk size. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes and compaction multiply the state space, so each configuration enables only what it needs.
 
-| Configuration | Appends of each writer session | Readers | Writes time out |
-|---|---|---|---|
-| `writers` | 1, 1 | 0 | Yes |
-| `readers` | 2, 1 | 1 | No |
-| `claims` | 1, 0, 0, 0 | 0 | No |
+| Configuration | Appends of each writer session | Readers | Writes that time out | Compaction |
+|---|---|---|---|---|
+| `writers` | 1, 1 | 0 | All | No |
+| `readers` | 2, 1 | 1 | None | No |
+| `claims` | 1, 0, 0, 0 | 0 | None | No |
+| `compaction` | 2 | 0 | Manifest and chunk writes | Yes |
+| `compactedReads` | 2 | 1 | None | Yes |
 
-On 6 cores, TLC checks `readers` in 5 minutes, `writers` in 11 and `claims` in an hour.
+On 6 cores, TLC checks `compactedReads` in 2 minutes, `readers` in 6, `compaction` in 10, `writers` in 30 and `claims` in 2 hours and 10 minutes.
 
 ## Conformance
 
@@ -58,7 +60,7 @@ GCS has no local emulator. [fake-gcs-server](https://github.com/fsouza/fake-gcs-
 
 ## Benchmark
 
-[fencelog-bench](crates/fencelog-bench) writes a new log for each concurrency level and keeps that many appends in flight for a fixed time. It prints a Markdown table with throughput, p50, p99 and max latency, and store requests per million appends. Retries inside the store client are not counted.
+[fencelog-bench](crates/fencelog-bench) writes a new log for each concurrency level and keeps that many appends in flight for a fixed time. Then it reads the log from the start, as a process that recovers from it would. It prints a Markdown table with throughput, p50, p99 and max latency, store requests per million appends, read throughput and GETs per million records read. Compaction requests are counted with the appends. Deletions after the grace period are not measured, and retries inside the store client are not counted. `--chunk-segments 0` turns compaction off.
 
 ```sh
 just bench --concurrency 1,64,1024 --record-bytes 256 --seconds 30

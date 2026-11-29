@@ -24,6 +24,10 @@ pub struct Report {
     pub conflicts: u64,
     pub segments_written: u64,
     pub segments_deleted: u64,
+    pub chunks_written: u64,
+    pub chunks_deleted: u64,
+    /// Chunk writes that found the chunk already created.
+    pub chunk_conflicts: u64,
     pub pauses: u64,
     pub timeouts: u64,
     pub outages: u64,

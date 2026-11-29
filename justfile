@@ -23,7 +23,7 @@ sim seeds="100000" first="0":
     FENCELOG_SIM_SEEDS={{seeds}} FENCELOG_SIM_FIRST_SEED={{first}} cargo test --release --locked -p fencelog-sim --test simulation -- --nocapture
 
 quint := "npx --yes @informalsystems/quint@0.35.0"
-spec_configs := "writers readers claims"
+spec_configs := "writers readers claims compaction compactedReads"
 
 # Simulates random traces of each configuration in spec/protocol.qnt.
 spec-sim samples="10000" configs=spec_configs:

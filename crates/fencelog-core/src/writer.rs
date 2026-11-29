@@ -4,13 +4,13 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use crate::format::{
-    MAX_RECORD_LEN, MAX_SEGMENT_LEN, Manifest, SEGMENT_HEADER_LEN, Segment, SegmentHeader,
-    SegmentId, WriterId, stored_record_len,
+    CHUNK_HEADER_LEN, Chunk, ChunkHeader, ChunkId, MAX_RECORD_LEN, MAX_SEGMENT_LEN, Manifest,
+    SEGMENT_HEADER_LEN, Segment, SegmentHeader, SegmentId, WriterId, stored_record_len,
 };
 use crate::io::{
     Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Version, earliest, unexpected,
 };
-use crate::search::SegmentSearch;
+use crate::search::Search;
 use crate::{Error, WriterConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,10 +30,11 @@ pub enum WriterEvent {
 ///
 /// Appends are grouped into batches, and each batch is committed by creating the next segment.
 /// Only one segment write is in flight at a time, and appends that arrive meanwhile are split
-/// into segments of at most [`WriterConfig::max_batch_bytes`]. Trims and deletions run on a
-/// second lane so they never delay commits. Only [`Error::Fenced`] and [`Error::Corrupt`] from
-/// that lane stop the writer. After any other failure it waits [`RetryPolicy::max_backoff`] and starts over,
-/// failing the trim in progress but not the deletion, which is tried again.
+/// into segments of at most [`WriterConfig::max_batch_bytes`]. Trims, compaction and deletions
+/// run on a second lane so they never delay commits. Only [`Error::Fenced`] and
+/// [`Error::Corrupt`] from that lane stop the writer. After any other failure it waits
+/// [`RetryPolicy::max_backoff`] and starts over, failing the trim in progress but not the
+/// compaction or deletion, which are tried again.
 ///
 /// [`RetryPolicy::max_backoff`]: crate::RetryPolicy::max_backoff
 pub struct Writer {
@@ -103,22 +104,95 @@ enum Commit {
     CheckingOwner(Segment),
 }
 
+#[derive(Clone, Copy)]
 struct ScheduledCollection {
-    up_to: SegmentId,
+    up_to: Collection,
     at: Duration,
 }
 
-/// Trims and deletions. Deletion keeps fence segments: a writer that was fenced while paused
-/// may still try to create the segment right after its last commit, and that slot always holds
-/// the fence of the claim that followed it.
+/// Deletes data segments and chunks below these, once the grace period has passed.
+#[derive(Clone, Copy)]
+struct Collection {
+    segments: SegmentId,
+    chunks: ChunkId,
+}
+
+/// Trims, compaction and deletions. Deletion keeps fence segments: a writer that was fenced
+/// while paused may still try to create the segment right after its last commit, and that slot
+/// always holds the fence of the claim that followed it.
 enum Maintenance {
     Idle,
-    Paused { until: Duration },
-    FindTrimSegment { target: u64, search: SegmentSearch },
+    Paused {
+        until: Duration,
+    },
+    FindTrimChunk {
+        target: u64,
+        search: Search<ChunkHeader>,
+    },
+    FindTrimSegment {
+        target: u64,
+        search: Search<SegmentHeader>,
+    },
+    ReadForChunk(ChunkBuilder),
+    WriteChunk(ChunkHeader),
+    CheckChunkWrite(ChunkHeader),
     UpdateManifest(Proposal),
     CheckManifestUpdate(Proposal),
-    Inspect { up_to: SegmentId, cursor: SegmentId },
-    Delete { up_to: SegmentId, cursor: SegmentId },
+    Inspect {
+        up_to: Collection,
+        cursor: SegmentId,
+    },
+    Delete {
+        up_to: Collection,
+        cursor: SegmentId,
+    },
+    DeleteChunk {
+        up_to: Collection,
+        cursor: ChunkId,
+    },
+}
+
+/// The records of the segments from the segment floor up to `cursor`, which go into the next
+/// chunk.
+struct ChunkBuilder {
+    cursor: SegmentId,
+    end: SegmentId,
+    max_len: usize,
+    len: usize,
+    first_offset: Option<u64>,
+    next_offset: u64,
+    records: Vec<Bytes>,
+}
+
+impl ChunkBuilder {
+    fn fits(&self, segment: &Segment) -> bool {
+        self.records.is_empty() || self.len + stored_records_len(&segment.records) <= self.max_len
+    }
+
+    /// Takes the records of the segment at `cursor`, which must continue the earlier ones.
+    fn add(&mut self, segment: Segment, segments_from: u64) -> Result<(), Error> {
+        let header = &segment.header;
+        if !header.is_fence() {
+            let continues = match self.first_offset {
+                Some(_) => header.first_offset == self.next_offset,
+                None => header.first_offset <= segments_from,
+            };
+            // Only a newer writer changes the segments between the floor and this writer's tail.
+            if !continues {
+                return Err(Error::Fenced);
+            }
+            self.first_offset.get_or_insert(header.first_offset);
+            self.next_offset = header.end_offset();
+            self.len += stored_records_len(&segment.records);
+            self.records.extend(segment.records);
+        }
+        self.cursor = self.cursor.next();
+        Ok(())
+    }
+}
+
+fn stored_records_len(records: &[Bytes]) -> usize {
+    records.iter().map(|record| stored_record_len(record)).sum()
 }
 
 struct Proposal {
@@ -216,7 +290,7 @@ impl Writer {
         let batch_due = (matches!(self.commit, Commit::Idle) && !self.batch.records.is_empty())
             .then(|| self.batch_deadline());
         let maintenance_due = match self.maintenance {
-            Maintenance::Idle => self.collection.as_ref().map(|c| c.at),
+            Maintenance::Idle => self.collection.map(|c| c.at),
             Maintenance::Paused { until } => Some(until),
             _ => None,
         };
@@ -362,46 +436,175 @@ impl Writer {
     fn start_maintenance(&mut self, now: Duration) {
         if let Some(target) = self.trim_requested.take() {
             if target > self.manifest.trim_before {
-                let search = SegmentSearch::offset(self.manifest.trim_segment, target);
-                self.continue_trim(target, search);
+                self.start_trim(target);
                 return;
             }
             self.events.push_back(WriterEvent::Trimmed {
                 trim_before: self.manifest.trim_before,
             });
         }
-        if let Some(collection) = &self.collection
+        if let Some(collection) = self.collection
             && collection.at <= now
         {
-            self.inspect(collection.up_to, self.manifest.collected_before);
+            self.inspect(collection.up_to, self.manifest.segments_collected_before);
+        }
+        if matches!(self.maintenance, Maintenance::Idle) {
+            self.start_compaction();
         }
     }
 
-    fn continue_trim(&mut self, target: u64, search: SegmentSearch) {
+    fn start_trim(&mut self, target: u64) {
+        let manifest = &self.manifest;
+        if target < manifest.compacted_before {
+            let search = Search::offset_below(manifest.chunk_floor, manifest.next_chunk, target);
+            self.continue_chunk_trim(target, search);
+        } else {
+            let search = Search::offset(manifest.segment_floor, target);
+            self.continue_segment_trim(target, search);
+        }
+    }
+
+    fn continue_chunk_trim(&mut self, target: u64, search: Search<ChunkHeader>) {
+        if let Some(chunk) = search.probe() {
+            let op = Op::GetChunkHeader { chunk };
+            self.maintenance_lane.start(op, &mut self.outbox);
+            self.maintenance = Maintenance::FindTrimChunk { target, search };
+            return;
+        }
+        let found = search.found().expect("search has finished");
+        self.propose(Manifest {
+            trim_before: target,
+            chunk_floor: found.at,
+            ..self.manifest.clone()
+        });
+    }
+
+    fn continue_segment_trim(&mut self, target: u64, search: Search<SegmentHeader>) {
         if let Some(segment) = search.probe() {
             let op = Op::GetSegmentHeader { segment };
             self.maintenance_lane.start(op, &mut self.outbox);
             self.maintenance = Maintenance::FindTrimSegment { target, search };
             return;
         }
-        let found = search.found().expect("search has finished");
+        let segment_floor = search.found().expect("search has finished").at;
+        // An earlier attempt to write the next chunk may still land, and it starts at the floor
+        // it was built from, so a new floor needs a new chunk number.
+        let next_chunk = if segment_floor == self.manifest.segment_floor {
+            self.manifest.next_chunk
+        } else {
+            self.manifest.next_chunk.next()
+        };
         self.propose(Manifest {
             trim_before: target,
-            trim_segment: found.segment,
+            segment_floor,
+            chunk_floor: next_chunk,
+            next_chunk,
             ..self.manifest.clone()
         });
     }
 
-    /// Deletes data segments from `cursor` up to `up_to`, one at a time.
-    fn inspect(&mut self, up_to: SegmentId, cursor: SegmentId) {
-        if cursor < up_to {
+    /// Starts reading the segments for the next chunk once enough of them follow the floor.
+    fn start_compaction(&mut self) {
+        let Some(compaction) = &self.config.compaction else {
+            return;
+        };
+        let floor = self.manifest.segment_floor;
+        let chunk_segments = compaction.chunk_segments.max(1);
+        if self.next_segment.0.saturating_sub(floor.0) < chunk_segments {
+            return;
+        }
+        let builder = ChunkBuilder {
+            cursor: floor,
+            end: SegmentId(floor.0 + chunk_segments),
+            max_len: compaction.max_chunk_bytes.min(MAX_SEGMENT_LEN),
+            len: CHUNK_HEADER_LEN,
+            first_offset: None,
+            next_offset: 0,
+            records: Vec::new(),
+        };
+        self.read_for_chunk(builder);
+    }
+
+    fn read_for_chunk(&mut self, builder: ChunkBuilder) {
+        let op = Op::GetSegment {
+            segment: builder.cursor,
+        };
+        self.maintenance_lane.start(op, &mut self.outbox);
+        self.maintenance = Maintenance::ReadForChunk(builder);
+    }
+
+    fn write_chunk(&mut self, builder: ChunkBuilder) {
+        let header = ChunkHeader {
+            log_id: self.manifest.log_id,
+            chunk: self.manifest.next_chunk,
+            first_segment: self.manifest.segment_floor,
+            end_segment: builder.cursor,
+            first_offset: builder
+                .first_offset
+                .unwrap_or(self.manifest.compacted_before),
+            record_count: u32::try_from(builder.records.len())
+                .expect("a chunk holds fewer than 2^32 records"),
+        };
+        let op = Op::PutChunk {
+            chunk: header.chunk,
+            body: Chunk {
+                header: header.clone(),
+                records: builder.records,
+            }
+            .encode(),
+        };
+        self.maintenance_lane.start(op, &mut self.outbox);
+        self.maintenance = Maintenance::WriteChunk(header);
+    }
+
+    /// Replaces the segments that `chunk` holds with it, whichever writer created it.
+    fn chunk_written(&mut self, chunk: &ChunkHeader) {
+        let manifest = &self.manifest;
+        let compacted_before = if chunk.record_count > 0 {
+            chunk.end_offset()
+        } else {
+            manifest.compacted_before
+        };
+        let next_chunk = chunk.chunk.next();
+        let chunk_floor = if compacted_before > manifest.trim_before {
+            manifest.chunk_floor
+        } else {
+            next_chunk
+        };
+        self.propose(Manifest {
+            compacted_before,
+            segment_floor: chunk.end_segment,
+            chunk_floor,
+            next_chunk,
+            ..manifest.clone()
+        });
+    }
+
+    /// Deletes data segments and then chunks from the collected bounds up to `up_to`, one at a
+    /// time.
+    fn inspect(&mut self, up_to: Collection, cursor: SegmentId) {
+        if cursor < up_to.segments {
             let op = Op::GetSegmentHeader { segment: cursor };
             self.maintenance_lane.start(op, &mut self.outbox);
             self.maintenance = Maintenance::Inspect { up_to, cursor };
-        } else if up_to > self.manifest.collected_before {
+        } else {
+            self.delete_chunk(up_to, self.manifest.chunks_collected_before);
+        }
+    }
+
+    fn delete_chunk(&mut self, up_to: Collection, cursor: ChunkId) {
+        let manifest = &self.manifest;
+        if cursor < up_to.chunks {
+            let op = Op::DeleteChunk { chunk: cursor };
+            self.maintenance_lane.start(op, &mut self.outbox);
+            self.maintenance = Maintenance::DeleteChunk { up_to, cursor };
+        } else if up_to.segments > manifest.segments_collected_before
+            || up_to.chunks > manifest.chunks_collected_before
+        {
             self.propose(Manifest {
-                collected_before: up_to,
-                ..self.manifest.clone()
+                segments_collected_before: up_to.segments.max(manifest.segments_collected_before),
+                chunks_collected_before: up_to.chunks.max(manifest.chunks_collected_before),
+                ..manifest.clone()
             });
         }
     }
@@ -435,7 +638,7 @@ impl Writer {
 
     fn trim_in_progress(&self) -> bool {
         match &self.maintenance {
-            Maintenance::FindTrimSegment { .. } => true,
+            Maintenance::FindTrimChunk { .. } | Maintenance::FindTrimSegment { .. } => true,
             Maintenance::UpdateManifest(proposal) | Maintenance::CheckManifestUpdate(proposal) => {
                 proposal.manifest.trim_before > self.manifest.trim_before
             }
@@ -444,14 +647,60 @@ impl Writer {
     }
 
     fn advance_maintenance(&mut self, result: IoResult, now: Duration) -> Result<(), Error> {
+        let log_id = self.manifest.log_id;
         match (
             std::mem::replace(&mut self.maintenance, Maintenance::Idle),
             result,
         ) {
+            (Maintenance::FindTrimChunk { target, mut search }, result) => {
+                let chunk = search.probe().expect("search is running");
+                let header = match result {
+                    Ok(response) => ChunkHeader::decode_checked(&response.body, log_id, chunk)?,
+                    Err(IoError::NotFound) => return Err(Error::Fenced),
+                    Err(error) => return Err(unexpected(error)),
+                };
+                search.observe(chunk, Some(header));
+                self.continue_chunk_trim(target, search);
+            }
             (Maintenance::FindTrimSegment { target, mut search }, result) => {
                 let segment = search.probe().expect("search is running");
                 search.observe(segment, self.optional_header(result, segment)?);
-                self.continue_trim(target, search);
+                self.continue_segment_trim(target, search);
+            }
+            (Maintenance::ReadForChunk(mut builder), Ok(response)) => {
+                let segment = Segment::decode(response.body)?;
+                segment.header.check_identity(log_id, builder.cursor)?;
+                if !builder.fits(&segment) {
+                    self.write_chunk(builder);
+                    return Ok(());
+                }
+                builder.add(segment, self.manifest.segments_from())?;
+                if builder.cursor < builder.end {
+                    self.read_for_chunk(builder);
+                } else {
+                    self.write_chunk(builder);
+                }
+            }
+            (Maintenance::ReadForChunk(_), Err(IoError::NotFound)) => return Err(Error::Fenced),
+            (Maintenance::WriteChunk(chunk), Ok(_)) => self.chunk_written(&chunk),
+            (Maintenance::WriteChunk(chunk), Err(IoError::Conflict)) => {
+                let op = Op::GetChunkHeader { chunk: chunk.chunk };
+                self.maintenance_lane.start(op, &mut self.outbox);
+                self.maintenance = Maintenance::CheckChunkWrite(chunk);
+            }
+            (Maintenance::CheckChunkWrite(chunk), Ok(response)) => {
+                let slot = chunk.chunk;
+                let found = ChunkHeader::decode_checked(&response.body, log_id, slot)?;
+                if found.first_segment != chunk.first_segment {
+                    return Err(Error::Corrupt(format!(
+                        "chunk {slot} starts at segment {} instead of the segment floor",
+                        found.first_segment
+                    )));
+                }
+                self.chunk_written(&found);
+            }
+            (Maintenance::CheckChunkWrite(_), Err(IoError::NotFound)) => {
+                return Err(Error::Fenced);
             }
             (Maintenance::UpdateManifest(proposal), Ok(response)) => {
                 self.manifest_updated(proposal.manifest, response.version, now);
@@ -491,6 +740,9 @@ impl Writer {
             (Maintenance::Delete { up_to, cursor }, Ok(_) | Err(IoError::NotFound)) => {
                 self.inspect(up_to, cursor.next());
             }
+            (Maintenance::DeleteChunk { up_to, cursor }, Ok(_) | Err(IoError::NotFound)) => {
+                self.delete_chunk(up_to, cursor.next());
+            }
             (_, Err(error)) => return Err(unexpected(error)),
             (Maintenance::Idle | Maintenance::Paused { .. }, Ok(_)) => {
                 unreachable!("an idle maintenance lane has no request")
@@ -523,22 +775,27 @@ impl Writer {
                 trim_before: self.manifest.trim_before,
             });
         }
-        if self
-            .collection
-            .as_ref()
-            .is_some_and(|c| c.up_to <= self.manifest.collected_before)
-        {
+        if self.collection.is_some_and(|c| {
+            c.up_to.segments <= self.manifest.segments_collected_before
+                && c.up_to.chunks <= self.manifest.chunks_collected_before
+        }) {
             self.collection = None;
         }
         self.schedule_collection(now);
     }
 
-    /// Deletion waits for the grace period so that readers can finish trimmed segments.
+    /// Deletion waits for the grace period so that readers can finish trimmed and compacted
+    /// objects.
     fn schedule_collection(&mut self, now: Duration) {
-        if self.collection.is_none() && self.manifest.collected_before < self.manifest.trim_segment
-        {
+        let manifest = &self.manifest;
+        let pending = manifest.segments_collected_before < manifest.segment_floor
+            || manifest.chunks_collected_before < manifest.chunk_floor;
+        if self.collection.is_none() && pending {
             self.collection = Some(ScheduledCollection {
-                up_to: self.manifest.trim_segment,
+                up_to: Collection {
+                    segments: manifest.segment_floor,
+                    chunks: manifest.chunk_floor,
+                },
                 at: now.saturating_add(self.config.deletion_grace),
             });
         }
