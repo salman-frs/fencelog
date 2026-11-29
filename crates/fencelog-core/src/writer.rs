@@ -44,6 +44,7 @@ pub struct Writer {
     next_segment: SegmentId,
     durable_offset: u64,
     next_offset: u64,
+    last_commit_at: Duration,
     batch: Batch,
     commit: Commit,
     commit_lane: Lane,
@@ -110,6 +111,7 @@ impl Writer {
             next_segment: fence.segment.next(),
             durable_offset: fence.first_offset,
             next_offset: fence.first_offset,
+            last_commit_at: now,
             batch: Batch::default(),
             commit: Commit::Idle,
             commit_lane: Lane::default(),
@@ -210,7 +212,7 @@ impl Writer {
         }
         let outcome = if self.commit_lane.owns(id) {
             match self.commit_lane.complete(result, now, &self.config.retry) {
-                Completion::Done(result) => self.on_commit_result(result),
+                Completion::Done(result) => self.on_commit_result(result, now),
                 Completion::Retrying => Ok(()),
             }
         } else if self.maintenance_lane.owns(id) {
@@ -252,7 +254,8 @@ impl Writer {
     fn batch_deadline(&self) -> Duration {
         self.batch
             .started_at
-            .saturating_add(self.config.max_batch_delay)
+            .max(self.last_commit_at)
+            .saturating_add(self.config.linger)
     }
 
     fn write_batch(&mut self) {
@@ -278,9 +281,9 @@ impl Writer {
         self.commit = Commit::Writing(segment);
     }
 
-    fn on_commit_result(&mut self, result: IoResult) -> Result<(), Error> {
+    fn on_commit_result(&mut self, result: IoResult, now: Duration) -> Result<(), Error> {
         match (std::mem::replace(&mut self.commit, Commit::Idle), result) {
-            (Commit::Writing(segment), Ok(_)) => self.committed(&segment),
+            (Commit::Writing(segment), Ok(_)) => self.committed(&segment, now),
             (Commit::Writing(segment), Err(IoError::Conflict)) => {
                 let op = Op::GetSegmentHeader {
                     segment: segment.header.segment,
@@ -293,7 +296,7 @@ impl Writer {
                 let found =
                     SegmentHeader::decode_checked(&response.body, self.manifest.log_id, slot)?;
                 if found == segment.header {
-                    self.committed(&segment);
+                    self.committed(&segment, now);
                 } else if found.is_fence() && found.epoch < self.manifest.epoch {
                     // A claim that lost to ours still placed its fence here. It holds no
                     // records, so the batch moves to the next slot.
@@ -311,8 +314,9 @@ impl Writer {
         Ok(())
     }
 
-    fn committed(&mut self, segment: &Segment) {
+    fn committed(&mut self, segment: &Segment, now: Duration) {
         self.durable_offset = segment.header.end_offset();
+        self.last_commit_at = now;
         self.next_segment = segment.header.segment.next();
         self.events.push_back(WriterEvent::Durable {
             next_offset: self.durable_offset,

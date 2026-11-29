@@ -52,7 +52,7 @@ impl Params {
         Params {
             writer: WriterConfig {
                 max_batch_bytes: rng.between(16, 4096) as usize,
-                max_batch_delay: rng.millis(0, 20),
+                linger: rng.millis(0, 20),
                 deletion_grace: rng.millis(0, 2000),
                 max_fence_attempts: rng.between(1, 10) as u32,
                 retry: retry.clone(),
