@@ -20,7 +20,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 fn fast_options() -> Options {
     Options {
         writer: WriterConfig {
-            max_batch_delay: Duration::from_millis(2),
+            linger: Duration::from_millis(2),
             deletion_grace: Duration::ZERO,
             ..WriterConfig::default()
         },

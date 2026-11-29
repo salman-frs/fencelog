@@ -31,8 +31,10 @@ impl Default for RetryPolicy {
 pub struct WriterConfig {
     /// A batch is written as soon as it holds this many record bytes.
     pub max_batch_bytes: usize,
-    /// A batch is written at the latest this long after its first record was appended.
-    pub max_batch_delay: Duration,
+    /// A smaller batch is written once this long has passed since its first record and since
+    /// the previous commit. Appenders that append again right after a commit then share one
+    /// batch instead of splitting into batches that take turns.
+    pub linger: Duration,
     /// How long trimmed segments stay readable before they are deleted.
     pub deletion_grace: Duration,
     /// A claim fails with [`Error::Contended`](crate::Error::Contended) once this many of its
@@ -45,7 +47,7 @@ impl Default for WriterConfig {
     fn default() -> Self {
         WriterConfig {
             max_batch_bytes: 1 << 20,
-            max_batch_delay: Duration::from_millis(10),
+            linger: Duration::from_millis(5),
             deletion_grace: Duration::from_secs(5 * 60),
             max_fence_attempts: 10,
             retry: RetryPolicy::default(),

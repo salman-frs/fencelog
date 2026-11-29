@@ -2,6 +2,7 @@
 //! level, and prints a Markdown table.
 
 mod counting;
+mod latency;
 
 use std::error::Error;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -17,6 +18,7 @@ use object_store::{ObjectStore, parse_url_opts};
 use url::Url;
 
 use crate::counting::{CountingStore, Requests};
+use crate::latency::LatencyStore;
 
 #[derive(Parser)]
 struct Args {
@@ -32,10 +34,13 @@ struct Args {
     /// Duration of each level.
     #[arg(long, default_value = "10")]
     seconds: NonZeroU64,
-    #[arg(long, default_value_t = 10)]
-    max_batch_delay_ms: u64,
+    #[arg(long, default_value_t = 5)]
+    linger_ms: u64,
     #[arg(long, default_value_t = 1 << 20)]
     max_batch_bytes: usize,
+    /// Delay added to every store request, to model a store far away.
+    #[arg(long, default_value_t = 0)]
+    added_latency_ms: u64,
 }
 
 struct Measurement {
@@ -48,11 +53,15 @@ struct Measurement {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    let (store, root) = connect(&args.store)?;
+    let (mut store, root) = connect(&args.store)?;
+    if args.added_latency_ms > 0 {
+        let latency = Duration::from_millis(args.added_latency_ms);
+        store = Arc::new(LatencyStore::new(store, latency));
+    }
     let store = Arc::new(CountingStore::new(store));
     let options = Options {
         writer: WriterConfig {
-            max_batch_delay: Duration::from_millis(args.max_batch_delay_ms),
+            linger: Duration::from_millis(args.linger_ms),
             max_batch_bytes: args.max_batch_bytes,
             ..WriterConfig::default()
         },
@@ -63,8 +72,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let duration = Duration::from_secs(args.seconds.get());
 
     println!(
-        "Store `{}`, {} byte records, batches of up to {} bytes or {} ms, {} s per level.\n",
-        args.store, args.record_bytes, args.max_batch_bytes, args.max_batch_delay_ms, args.seconds
+        "Store `{}` with {} ms added latency, {} byte records, batches of up to {} bytes, {} ms linger, {} s per level.\n",
+        args.store,
+        args.added_latency_ms,
+        args.record_bytes,
+        args.max_batch_bytes,
+        args.linger_ms,
+        args.seconds
     );
     println!(
         "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends |"

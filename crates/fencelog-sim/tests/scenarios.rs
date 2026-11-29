@@ -58,7 +58,7 @@ fn settle(machine: &mut impl Machine, store: &mut SimStore) {
 
 fn config() -> WriterConfig {
     WriterConfig {
-        max_batch_delay: Duration::ZERO,
+        linger: Duration::ZERO,
         deletion_grace: Duration::ZERO,
         ..WriterConfig::default()
     }
@@ -303,7 +303,7 @@ fn unbounded_durations_do_not_overflow() {
     let mut store = SimStore::default();
     let config = WriterConfig {
         max_batch_bytes: 1,
-        max_batch_delay: forever,
+        linger: forever,
         deletion_grace: forever,
         ..config()
     };
@@ -506,4 +506,44 @@ fn claim_that_loses_its_fence_slot_to_a_newer_claim_is_fenced() {
     execute(&mut stale, &mut store, fence_write);
     settle(&mut stale, &mut store);
     assert_eq!(stale.poll_outcome().unwrap().err(), Some(Error::Fenced));
+}
+
+fn segment_write(writer: &mut Writer) -> (Request, Segment) {
+    let request = writer.poll_request().expect("a request");
+    let Op::PutSegment { body, .. } = &request.op else {
+        panic!("expected a segment write, got {:?}", request.op);
+    };
+    let segment = Segment::decode(body.clone()).expect("valid segment");
+    (request, segment)
+}
+
+#[test]
+fn appends_right_after_a_commit_join_the_batch_that_waited_for_it() {
+    let linger = Duration::from_millis(10);
+    let mut store = SimStore::default();
+    let mut claim = Claim::new(WriterId(1), LogId(1), WriterConfig { linger, ..config() });
+    settle(&mut claim, &mut store);
+    let mut writer = claim.poll_outcome().unwrap().unwrap();
+
+    writer.append(Bytes::from("r0"), NOW).unwrap();
+    writer.handle_timeout(NOW + linger);
+    let (first, _) = segment_write(&mut writer);
+    writer
+        .append(Bytes::from("r1"), NOW + linger + Duration::from_millis(1))
+        .unwrap();
+
+    let committed_at = NOW + Duration::from_millis(40);
+    writer.handle_io(first.id, store.apply(&first.op), committed_at);
+    assert!(
+        writer.poll_request().is_none(),
+        "r1 lingers after the commit"
+    );
+    assert_eq!(writer.poll_timeout(), Some(committed_at + linger));
+
+    writer
+        .append(Bytes::from("r2"), committed_at + Duration::from_millis(1))
+        .unwrap();
+    writer.handle_timeout(committed_at + linger);
+    let (_, second) = segment_write(&mut writer);
+    assert_eq!(second.records, [Bytes::from("r1"), Bytes::from("r2")]);
 }

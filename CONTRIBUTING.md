@@ -67,4 +67,8 @@ cargo run --release -p fencelog-bench -- --help
 
 To benchmark another store, run the binary with `FENCELOG_STORE_URL` set. It writes to `fencelog-bench/` under the URL's path. The cost of a million appends is the PUT count per million appends times the provider's price per PUT.
 
-Emulator numbers show library overhead and the effect of batching, not cloud latency.
+Emulator numbers show library overhead and the effect of batching, not cloud latency. `--added-latency-ms` delays every request to model a remote store, for example to compare `--linger-ms` values:
+
+```sh
+cargo run --release -p fencelog-bench -- --added-latency-ms 30 --linger-ms 0
+```
