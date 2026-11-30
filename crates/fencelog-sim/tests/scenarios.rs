@@ -6,7 +6,7 @@ use bytes::Bytes;
 use fencelog_core::format::{RECORD_PREFIX_LEN, SEGMENT_HEADER_LEN, Segment};
 use fencelog_core::{
     ChunkId, Claim, CompactionConfig, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader,
-    ReaderConfig, Request, RetryPolicy, SegmentHeader, SegmentId, Writer, WriterConfig,
+    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, Writer, WriterConfig,
     WriterEvent, WriterId,
 };
 use fencelog_sim::SimStore;
@@ -344,6 +344,37 @@ fn unbounded_durations_do_not_overflow() {
     assert_eq!(reader.poll_timeout(), Some(forever));
 }
 
+/// Reads until the reader delivers a record, so it stops at the segment after that record.
+fn first_record(store: &mut SimStore, reader: &mut Reader) -> Record {
+    loop {
+        if let Some(record) = reader.poll_record() {
+            return record.unwrap();
+        }
+        let request = reader.poll_request().unwrap();
+        execute(reader, store, request);
+    }
+}
+
+/// Writes a fence into `segment` the way a claim that paused before its fence write would.
+fn put_stray_fence(store: &mut SimStore, segment: u64, first_offset: u64) {
+    let stray_fence = Segment {
+        header: SegmentHeader {
+            log_id: LogId(1),
+            segment: SegmentId(segment),
+            epoch: 1,
+            writer_id: WriterId(77),
+            first_offset,
+            record_count: 0,
+        },
+        records: Vec::new(),
+    };
+    let op = Op::PutSegment {
+        segment: SegmentId(segment),
+        body: stray_fence.encode(),
+    };
+    store.apply(&op).unwrap();
+}
+
 #[test]
 fn reader_reports_trim_instead_of_skipping_past_a_stray_fence() {
     let mut store = SimStore::default();
@@ -353,39 +384,39 @@ fn reader_reports_trim_instead_of_skipping_past_a_stray_fence() {
     }
 
     let mut reader = Reader::new(0, ReaderConfig::default());
-    let first = loop {
-        if let Some(record) = reader.poll_record() {
-            break record.unwrap();
-        }
-        let request = reader.poll_request().unwrap();
-        execute(&mut reader, &mut store, request);
-    };
-    assert_eq!(first.offset, 0);
+    assert_eq!(first_record(&mut store, &mut reader).offset, 0);
 
     trim(&mut writer, &mut store, 2);
     assert!(!exists(&mut store, 3), "segment 3 was collected");
-    let stray_fence = Segment {
-        header: SegmentHeader {
-            log_id: LogId(1),
-            segment: SegmentId(3),
-            epoch: 1,
-            writer_id: WriterId(77),
-            first_offset: 2,
-            record_count: 0,
-        },
-        records: Vec::new(),
-    };
-    let op = Op::PutSegment {
-        segment: SegmentId(3),
-        body: stray_fence.encode(),
-    };
-    store.apply(&op).unwrap();
+    put_stray_fence(&mut store, 3, 2);
 
     settle(&mut reader, &mut store);
     assert_eq!(
         reader.poll_record(),
         Some(Err(Error::Trimmed { trim_before: 2 }))
     );
+}
+
+#[test]
+fn reader_reads_chunks_past_a_stray_fence_in_a_compacted_segment() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(3));
+    append(&mut writer, &mut store, "r0");
+
+    let mut reader = Reader::new(0, ReaderConfig::default());
+    assert_eq!(first_record(&mut store, &mut reader).offset, 0);
+
+    append(&mut writer, &mut store, "r1");
+    assert!(
+        chunk_exists(&mut store, 1) && !exists(&mut store, 3),
+        "segments 1 to 3 were compacted and collected"
+    );
+    put_stray_fence(&mut store, 3, 1);
+    let mut next = claim(&mut store, 2);
+    append(&mut next, &mut store, "r2");
+
+    let (read, _) = read_all(&mut store, &mut reader);
+    assert_eq!(read, records(&["r0", "r1", "r2"])[1..]);
 }
 
 #[test]
@@ -759,6 +790,41 @@ fn cold_reader_reads_each_chunk_once_and_then_the_newest_segments() {
         2,
         "{ops:?}"
     );
+}
+
+#[test]
+fn cold_reader_finds_an_offset_in_an_evenly_filled_log_with_few_header_reads() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(16));
+    for _ in 0..1000 {
+        append(&mut writer, &mut store, "r");
+    }
+    trim(&mut writer, &mut store, 100);
+    let manifest = manifest(&mut store);
+    assert_eq!(manifest.next_chunk, ChunkId(63), "chunks of 16 segments");
+    assert!(
+        manifest.compacted_before < 1000,
+        "the newest records are in segments"
+    );
+
+    for offset in [100, 101, 555, manifest.compacted_before - 1, 999, 1000] {
+        let mut reader = Reader::new(offset, ReaderConfig::default());
+        let (read, ops) = read_all(&mut store, &mut reader);
+        assert_eq!(
+            read.first().map(|(first, _)| *first),
+            (offset < 1000).then_some(offset)
+        );
+        let seek = ops
+            .iter()
+            .take_while(|op| !matches!(op, Op::GetChunk { .. } | Op::GetSegment { .. }));
+        let header_reads = seek
+            .filter(|op| matches!(op, Op::GetChunkHeader { .. } | Op::GetSegmentHeader { .. }))
+            .count();
+        assert!(
+            header_reads <= 3,
+            "{header_reads} header reads to seek {offset}"
+        );
+    }
 }
 
 #[test]

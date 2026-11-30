@@ -1,5 +1,6 @@
 //! Measures append latency, throughput and store requests of one writer at each concurrency
-//! level, then reads each log back from the start, and prints a Markdown table.
+//! level, then reads each log back from the start and from offsets spread over it, and prints a
+//! Markdown table.
 
 mod counting;
 mod latency;
@@ -53,12 +54,21 @@ struct Measurement {
     sorted_latencies: Vec<Duration>,
     requests: Requests,
     read_back: ReadBack,
+    seeks: Seeks,
 }
 
 struct ReadBack {
     elapsed: Duration,
     requests: Requests,
 }
+
+struct Seeks {
+    count: u64,
+    sorted_latencies: Vec<Duration>,
+    requests: Requests,
+}
+
+const SEEKS: u64 = 100;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -97,9 +107,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         args.seconds
     );
     println!(
-        "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends | Reads/s from the start | GETs per 1M reads |"
+        "| Concurrency | Appends/s | MiB/s | p50 ms | p99 ms | Max ms | PUTs per 1M appends | GETs per 1M appends | Reads/s from the start | GETs per 1M reads | GETs per seek | Seek p50 ms |"
     );
-    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+    println!("|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for (level, concurrency) in args.concurrency.into_iter().enumerate() {
         let concurrency = concurrency.get();
         let log = Log::new(
@@ -165,12 +175,14 @@ async fn measure(
     drop(writer);
     latencies.sort_unstable();
     let read_back = read_back(log, store, latencies.len()).await?;
+    let seeks = seek(log, store, latencies.len()).await?;
     Ok(Measurement {
         concurrency,
         elapsed,
         sorted_latencies: latencies,
         requests,
         read_back,
+        seeks,
     })
 }
 
@@ -188,14 +200,35 @@ async fn read_back(log: &Log, store: &CountingStore, records: usize) -> fencelog
     })
 }
 
+/// Opens a reader at each of [`SEEKS`] offsets spread over the first `records` records and takes
+/// one record, as a consumer that resumes from a stored offset would.
+async fn seek(log: &Log, store: &CountingStore, records: usize) -> fencelog::Result<Seeks> {
+    let before = store.requests();
+    let mut latencies = Vec::new();
+    for seek in 0..SEEKS {
+        let offset = records as u64 * seek / SEEKS;
+        let started = Instant::now();
+        let record = log.read_from(offset).next().await;
+        record.expect("the log holds the offset")?;
+        latencies.push(started.elapsed());
+    }
+    latencies.sort_unstable();
+    Ok(Seeks {
+        count: SEEKS,
+        sorted_latencies: latencies,
+        requests: store.requests() - before,
+    })
+}
+
 fn row(measurement: &Measurement, record_bytes: usize) -> String {
     let latencies = &measurement.sorted_latencies;
     let appends = latencies.len() as f64;
     let seconds = measurement.elapsed.as_secs_f64();
     let per_million_appends = |requests: u64| requests as f64 * 1e6 / appends;
     let read_back = &measurement.read_back;
+    let seeks = &measurement.seeks;
     format!(
-        "| {} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.0} | {:.0} |",
+        "| {} | {:.0} | {:.2} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.0} | {:.0} | {:.1} | {:.1} |",
         measurement.concurrency,
         appends / seconds,
         appends * record_bytes as f64 / seconds / (1 << 20) as f64,
@@ -206,6 +239,8 @@ fn row(measurement: &Measurement, record_bytes: usize) -> String {
         per_million_appends(measurement.requests.gets),
         appends / read_back.elapsed.as_secs_f64(),
         per_million_appends(read_back.requests.gets),
+        seeks.requests.gets as f64 / seeks.count as f64,
+        millis(percentile(&seeks.sorted_latencies, 0.50)),
     )
 }
 

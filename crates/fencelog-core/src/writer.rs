@@ -456,10 +456,10 @@ impl Writer {
     fn start_trim(&mut self, target: u64) {
         let manifest = &self.manifest;
         if target < manifest.compacted_before {
-            let search = Search::offset_below(manifest.chunk_floor, manifest.next_chunk, target);
+            let search = Search::chunks(manifest, target);
             self.continue_chunk_trim(target, search);
         } else {
-            let search = Search::offset(manifest.segment_floor, target);
+            let search = Search::segments(manifest, target);
             self.continue_segment_trim(target, search);
         }
     }

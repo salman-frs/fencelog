@@ -20,27 +20,31 @@ brew install just cargo-nextest cargo-deny
 | `just conformance` | Driver and store tests in memory and on the S3 and Azure Blob emulators |
 | `just conformance-s3`, `just conformance-azure` | The same on one emulator |
 | `just bench` | Append benchmark in memory and on each emulator |
-| `just spec-sim` | 10,000 random traces of each configuration of the protocol model |
-| `just spec-check` | Every reachable state of each configuration with TLC |
+| `just spec-sim` | 1,000 random traces of each configuration of the protocol model |
+| `just spec-check` | Every reachable state of each configuration with TLC, which takes hours |
 | `just spec-check writers` | The same for one configuration |
 
-`just check` must pass before every commit. Changes to the format or protocol also update [spec/format.md](spec/format.md) and [spec/protocol.qnt](spec/protocol.qnt), and pass `just sim` and `just spec-check`.
+`just check` must pass before every commit. Changes to the format or protocol also update [spec/format.md](spec/format.md) and [spec/protocol.qnt](spec/protocol.qnt), and pass `just sim` and `just spec-sim`.
 
-[CI](.github/workflows/ci.yml) runs `just check`, both conformance suites, 10,000 seeds and `just spec-sim` on every pull request and every push to `main`. Each night it also runs a million new seeds, `just spec-check` and the benchmark, and adds the benchmark tables to the run summary.
+[CI](.github/workflows/ci.yml) runs `just check`, both conformance suites and 10,000 seeds on every pull request and every push to `main`. Each night it also runs a million new seeds and the benchmark, and adds the benchmark tables to the run summary. [Spec](.github/workflows/spec.yml) runs `just spec-check` on each configuration for pull requests that change the model or the justfile. It skips a configuration that already passed with the same model and Quint version.
 
 ## Protocol model
 
 [spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. Compaction may replace any run of segments that starts at the segment floor, which covers every chunk size. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes and compaction multiply the state space, so each configuration enables only what it needs.
 
-| Configuration | Appends of each writer session | Readers | Writes that time out | Compaction |
-|---|---|---|---|---|
-| `writers` | 1, 1 | 0 | All | No |
-| `readers` | 2, 1 | 1 | None | No |
-| `claims` | 1, 0, 0, 0 | 0 | None | No |
-| `compaction` | 2 | 0 | Manifest and chunk writes | Yes |
-| `compactedReads` | 2 | 1 | None | Yes |
+| Configuration | Appends of each writer session | Readers | Writes that time out | Compaction | Probes |
+|---|---|---|---|---|---|
+| `writers` | 1, 1 | 0 | All | No | Gallop and bisect |
+| `readers` | 2, 1 | 1 | None | No | Gallop and bisect |
+| `claims` | 1, 0, 0, 0 | 0 | None | No | Gallop and bisect |
+| `compaction` | 2 | 0 | Manifest and chunk writes | Yes | Gallop and bisect |
+| `compactedReads` | 2 | 1 | None | Yes | Gallop and bisect |
+| `seeks` | 1, 1 | 1 | None | No | Any order |
+| `compactedSeeks` | 2 | 1 | None | Yes | Any order |
 
-On 6 cores, TLC checks `compactedReads` in 2 minutes, `readers` in 6, `compaction` in 10, `writers` in 30 and `claims` in 2 hours and 10 minutes.
+Reader and trim searches in `seeks` and `compactedSeeks` may probe any slot they have left, which covers every estimate of a guided search. Each probe then branches into one state per slot, so the larger configurations only gallop and bisect.
+
+On 6 cores, TLC checks `compactedReads` in under a minute, `compactedSeeks` in 3 minutes and `readers` in 26. `seeks` takes more than 30 minutes, and `claims` took 2 hours and 10 minutes before searches stopped at the object holding the offset.
 
 ## Conformance
 
@@ -60,7 +64,7 @@ GCS has no local emulator. [fake-gcs-server](https://github.com/fsouza/fake-gcs-
 
 ## Benchmark
 
-[fencelog-bench](crates/fencelog-bench) writes a new log for each concurrency level and keeps that many appends in flight for a fixed time. Then it reads the log from the start, as a process that recovers from it would. It prints a Markdown table with throughput, p50, p99 and max latency, store requests per million appends, read throughput and GETs per million records read. Compaction requests are counted with the appends. Deletions after the grace period are not measured, and retries inside the store client are not counted. `--chunk-segments 0` turns compaction off.
+[fencelog-bench](crates/fencelog-bench) writes a new log for each concurrency level and keeps that many appends in flight for a fixed time. Then it reads the log from the start, as a process that recovers from it would, and reads one record at each of 100 offsets spread over the log, as consumers that resume from a stored offset would. It prints a Markdown table with throughput, p50, p99 and max latency, store requests per million appends, read throughput, GETs per million records read, and GETs and p50 latency per seek. Compaction requests are counted with the appends. Deletions after the grace period are not measured, and retries inside the store client are not counted. `--chunk-segments 0` turns compaction off.
 
 ```sh
 just bench --concurrency 1,64,1024 --record-bytes 256 --seconds 30

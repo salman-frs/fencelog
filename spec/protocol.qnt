@@ -15,8 +15,15 @@ module fencelog {
   const LATE_WRITES: Set[str]
   // Whether writers compact segments into chunks.
   const COMPACTION: bool
+  // Whether reader and trim searches may probe any slot they have left, instead of only galloping
+  // and bisecting. Each probe then branches, so only small configurations can afford it.
+  const ANY_PROBE_ORDER: bool
 
   pure val WRITERS = APPENDS.keys()
+
+  // No segment is ever written past this slot: each batch takes one slot, and each claim at most
+  // MAX_FENCE_ATTEMPTS.
+  pure val LAST_SLOT = WRITERS.fold(0, (slots, w) => slots + APPENDS.get(w) + MAX_FENCE_ATTEMPTS)
 
   pure val NO_OFFSET = -1
   pure val END_OF_LOG = 1000
@@ -156,32 +163,47 @@ module fencelog {
     offset: int,
     below: MaybeSegment,
     above: int,
+    aboveFirst: int,
     step: int,
     fenceRunFirst: int,
     fenceRunNext: int,
+    guided: bool,
   }
 
-  // `above` is 0 until the search knows an upper bound.
-  pure def newSearch(floor: int, findTail: bool, offset: int, above: int): Search = {
+  // `above` is 0 until the search knows an upper bound. `aboveFirst` is the offset of the first
+  // record from `above` on, once the search knows that reading the offset starts there.
+  pure def newSearch(floor: int, findTail: bool, offset: int): Search = {
     floor: floor,
     findTail: findTail,
     offset: offset,
     below: Absent,
-    above: above,
+    above: 0,
+    aboveFirst: NO_OFFSET,
     step: 1,
     fenceRunFirst: 0,
     fenceRunNext: 0,
+    guided: false,
   }
 
-  pure def tailSearch(floor: int): Search = newSearch(floor, true, 0, 0)
+  pure def tailSearch(floor: int): Search = newSearch(floor, true, 0)
 
-  pure def offsetSearch(floor: int, offset: int): Search = newSearch(floor, false, offset, 0)
+  pure def offsetSearch(floor: int, offset: int): Search = newSearch(floor, false, offset)
 
-  pure def offsetSearchBelow(floor: int, ceiling: int, offset: int): Search =
-    newSearch(floor, false, offset, ceiling)
+  pure def segmentSearch(manifest: Manifest, offset: int): Search =
+    { ...offsetSearch(manifest.segmentFloor, offset), guided: true }
 
-  pure def previousEnd(search: Search): int =
-    match search.below { | Present(data) => end(data) | Absent => NO_OFFSET }
+  pure def chunkSearch(manifest: Manifest, offset: int): Search = {
+    ...offsetSearch(manifest.chunkFloor, offset),
+    above: manifest.nextChunk,
+    guided: true,
+  }
+
+  // Whether `above` is known to be where reading the offset starts.
+  pure def holdsOffset(search: Search): bool = search.aboveFirst != NO_OFFSET
+
+  pure def startOffset(search: Search): int =
+    if (holdsOffset(search)) search.aboveFirst
+    else match search.below { | Present(data) => end(data) | Absent => NO_OFFSET }
 
   pure def belowSlot(search: Search): int = match search.below {
     | Present(segment) => segment.slot
@@ -195,8 +217,19 @@ module fencelog {
     val below = belowSlot(search)
     if (search.fenceRunFirst > 0) search.fenceRunNext
     else if (search.above == 0) below + search.step
-    else if (search.above <= below + 1) 0
+    else if (search.above <= below + 1 or holdsOffset(search)) 0
     else below + (search.above - below) / 2
+
+  // Slots the search may probe next. A guided search may probe any slot it has left, which
+  // covers every estimate in search.rs, since any slot past LAST_SLOT stays missing like the
+  // first one.
+  pure def probes(search: Search): Set[int] =
+    if (ANY_PROBE_ORDER and search.guided and search.fenceRunFirst == 0 and searching(search))
+      val first = belowSlot(search) + 1
+      val last = if (search.above == 0) max(LAST_SLOT + 1, first) else search.above - 1
+      first.to(last).union(Set(probe(search)))
+    else
+      Set(probe(search))
 
   pure def observe(search: Search, slot: int, found: MaybeSegment): Search =
     val fence = match found { | Present(segment) => isFence(segment) | Absent => false }
@@ -211,7 +244,9 @@ module fencelog {
     else if (comesBefore)
       { ...outsideRun, below: found, step: if (search.above == 0) search.step * 2 else search.step }
     else
-      { ...outsideRun, above: if (fencesFrom > 0) fencesFrom else slot }
+      val first = match found { | Present(segment) => segment.first | Absent => NO_OFFSET }
+      val holdsOffset = first <= search.offset
+      { ...outsideRun, above: if (fencesFrom > 0) fencesFrom else slot, aboveFirst: if (holdsOffset) first else NO_OFFSET }
 
   pure def stepOverFence(search: Search, slot: int): Search =
     val first = if (search.fenceRunFirst > 0) search.fenceRunFirst else slot
@@ -620,9 +655,9 @@ module fencelog {
     if (target <= m.trimBefore)
       after
     else if (target < m.compactedBefore)
-      continueChunkTrim(after, target, offsetSearchBelow(m.chunkFloor, m.nextChunk, target))
+      continueChunkTrim(after, target, chunkSearch(m, target))
     else
-      continueSegmentTrim(after, target, offsetSearch(m.segmentFloor, target))
+      continueSegmentTrim(after, target, segmentSearch(m, target))
 
   // Takes the segment at the builder's cursor, which must continue the segments before it.
   pure def readForChunk(store: Store, writer: Writer, builder: ChunkBuilder): Transition =
@@ -650,16 +685,15 @@ module fencelog {
       | Absent => moveTo(store, Stopped)
     }
 
-  pure def advanceMaintenance(store: Store, w: str, writer: Writer): Transition = match writer.maintenance {
+  // `slot` is the object that a trim search probes.
+  pure def advanceMaintenance(store: Store, w: str, writer: Writer, slot: int): Transition = match writer.maintenance {
     | FindTrimChunk(t) =>
-      val num = probe(t.search)
-      match chunkAt(store, num) {
+      match chunkAt(store, slot) {
         | SomeChunk(chunk) =>
-          active(store, continueChunkTrim(writer, t.target, observe(t.search, num, Present(asSegment(chunk)))))
+          active(store, continueChunkTrim(writer, t.target, observe(t.search, slot, Present(asSegment(chunk)))))
         | NoChunk => moveTo(store, Stopped)
       }
     | FindTrimSegment(t) =>
-      val slot = probe(t.search)
       active(store, continueSegmentTrim(writer, t.target, observe(t.search, slot, segmentAt(store, slot))))
     | ReadForChunk(builder) => readForChunk(store, writer, builder)
     | WriteChunk(chunk) =>
@@ -718,17 +752,17 @@ module fencelog {
 
   pure def seek(reader: Reader, manifest: Manifest): Reader =
     if (reader.position < manifest.compactedBefore)
-      val search = offsetSearchBelow(manifest.chunkFloor, manifest.nextChunk, reader.position)
+      val search = chunkSearch(manifest, reader.position)
       { ...reader, phase: SeekChunk({ search: search, end: manifest.nextChunk }) }
     else
-      { ...reader, phase: Seek(offsetSearch(manifest.segmentFloor, reader.position)) }
+      { ...reader, phase: Seek(segmentSearch(manifest, reader.position)) }
 
   pure def resume(reader: Reader, manifest: Manifest, phase: ReaderPhase): Reader =
     if (reader.position < manifest.trimBefore)
       { ...reader, phase: Done(Trimmed) }
     else match phase {
       | Recheck(r) =>
-        if (r.segment <= manifest.segmentFloor) seek(reader, manifest)
+        if (r.segment <= manifest.segmentFloor or reader.position < manifest.compactedBefore) seek(reader, manifest)
         else if (r.discontinuous) { ...reader, phase: Done(Corrupt) }
         else { ...reader, phase: Read({ segment: r.segment, expected: r.expected }) }
       | MoreChunks(m) =>
@@ -756,19 +790,25 @@ module fencelog {
     else
       { ...reader, phase: MoreChunks({ chunk: r.chunk + 1, expected: expected }) }
 
-  pure def advanceReader(store: Store, reader: Reader): Reader = match reader.phase {
+  pure def readerProbes(reader: Reader): Set[int] = match reader.phase {
+    | SeekChunk(s) => probes(s.search)
+    | Seek(search) => probes(search)
+    | _ => Set(0)
+  }
+
+  // `slot` is the object that a seek probes.
+  pure def advanceReader(store: Store, reader: Reader, slot: int): Reader = match reader.phase {
     | SeekChunk(s) =>
-      val num = probe(s.search)
-      match chunkAt(store, num) {
+      match chunkAt(store, slot) {
         | SomeChunk(chunk) =>
-          val after = observe(s.search, num, Present(asSegment(chunk)))
+          val after = observe(s.search, slot, Present(asSegment(chunk)))
           if (searching(after))
             { ...reader, phase: SeekChunk({ ...s, search: after }) }
           else if (after.above == s.end)
             { ...reader, phase: Done(Corrupt) }
           else
-            { ...reader, phase: ReadChunk({ chunk: after.above, expected: previousEnd(after), end: s.end }) }
-        | NoChunk => { ...reader, phase: RecheckChunk(num) }
+            { ...reader, phase: ReadChunk({ chunk: after.above, expected: startOffset(after), end: s.end }) }
+        | NoChunk => { ...reader, phase: RecheckChunk(slot) }
       }
     | ReadChunk(r) => match chunkAt(store, r.chunk) {
       | SomeChunk(chunk) =>
@@ -781,12 +821,11 @@ module fencelog {
       | NoChunk => { ...reader, phase: RecheckChunk(r.chunk) }
     }
     | Seek(search) =>
-      val slot = probe(search)
       val after = observe(search, slot, segmentAt(store, slot))
       if (searching(after))
         { ...reader, phase: Seek(after) }
       else
-        { ...reader, phase: Read({ segment: after.above, expected: previousEnd(after) }) }
+        { ...reader, phase: Read({ segment: after.above, expected: startOffset(after) }) }
     | Read(r) => match segmentAt(store, r.segment) {
       | Present(segment) =>
         if (isFence(segment))
@@ -872,8 +911,15 @@ module fencelog {
 
   pure def storeSteps(store: Store, w: str, writer: Writer): Set[Transition] = Set(
     when(writer.commit != Idle, advanceCommit(store, writer)),
-    when(writer.maintenance != Rest, advanceMaintenance(store, w, writer)),
+    if (writer.maintenance == Rest) Set()
+    else maintenanceProbes(writer).map(slot => advanceMaintenance(store, w, writer, slot)),
   ).flatten()
+
+  pure def maintenanceProbes(writer: Writer): Set[int] = match writer.maintenance {
+    | FindTrimChunk(t) => probes(t.search)
+    | FindTrimSegment(t) => probes(t.search)
+    | _ => Set(0)
+  }
 
   // A timed-out write is sent again, and the timed-out copy may still land later.
   pure def timeouts(store: Store, session: Session): Set[Transition] =
@@ -920,8 +966,9 @@ module fencelog {
     },
   }
 
-  action readerStep(r: str): bool =
-    val reader = advanceReader(store, readers.get(r))
+  action readerStep(r: str): bool = all {
+    nondet slot = readerProbes(readers.get(r)).oneOf()
+    val reader = advanceReader(store, readers.get(r), slot)
     all {
       reader != readers.get(r),
       store' = store,
@@ -932,7 +979,8 @@ module fencelog {
       trimmedTo' = trimmedTo,
       highWater' = highWater,
       floorMark' = floorMark,
-    }
+    },
+  }
 
   action init = all {
     store' = emptyStore,
@@ -996,6 +1044,8 @@ module fencelog {
   }
 
   invariant noWriterFindsTheLogCorrupt = WRITERS.forall(w => sessions.get(w) != Broken)
+
+  invariant segmentsStayWithinLastSlot = store.segments.keys().forall(slot => slot <= LAST_SLOT)
 
   // 1. Offsets are unique, increasing and without gaps.
   invariant offsetsAreUniqueAndGapless = and {
@@ -1118,6 +1168,7 @@ module writers {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "segment", "chunk", "delete"),
     COMPACTION = false,
+    ANY_PROBE_ORDER = false,
   ).*
 }
 
@@ -1128,6 +1179,7 @@ module readers {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    ANY_PROBE_ORDER = false,
   ).*
 }
 
@@ -1138,6 +1190,7 @@ module claims {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    ANY_PROBE_ORDER = false,
   ).*
 }
 
@@ -1148,6 +1201,7 @@ module compaction {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "chunk"),
     COMPACTION = true,
+    ANY_PROBE_ORDER = false,
   ).*
 }
 
@@ -1158,5 +1212,28 @@ module compactedReads {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = true,
+    ANY_PROBE_ORDER = false,
+  ).*
+}
+
+module seeks {
+  import fencelog(
+    APPENDS = Map("a" -> 1, "b" -> 1),
+    READERS = Set("r"),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set(),
+    COMPACTION = false,
+    ANY_PROBE_ORDER = true,
+  ).*
+}
+
+module compactedSeeks {
+  import fencelog(
+    APPENDS = Map("a" -> 2),
+    READERS = Set("r"),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set(),
+    COMPACTION = true,
+    ANY_PROBE_ORDER = true,
   ).*
 }

@@ -131,13 +131,15 @@ Only a newer writer changes the segments between `segment_floor` and a writer's 
 
 1. Read the manifest and reject offsets below `trim_before`.
 2. Below `compacted_before`, search the live chunks for the start chunk and read chunks in order. After the last chunk the manifest lists, read the manifest again, since compaction may have added chunks meanwhile.
-3. From `compacted_before` on, search from `segment_floor` for the start segment. The search bisects over data segments and steps over fences.
+3. From `compacted_before` on, search from `segment_floor` for the start segment. The search steps over fences.
 4. Read segments in order and skip fences.
 5. At a missing segment, poll with backoff and re-read the manifest from time to time.
 
+Searches for an offset read one header per probe and may probe in any order, which only changes how many requests they take. A search ends once it reads the header of the object holding the offset, or once it has read both neighbours of where reading starts. Readers and trims estimate which object holds the offset, as if records were spread evenly between the offsets they know, starting from `trim_before`, `compacted_before` and the headers read so far. An estimate that fails to halve the objects left is followed by a gallop or bisection probe, so an estimated search takes at most about twice the probes of one that only gallops and bisects.
+
 The reader fails with `Trimmed` when the manifest shows that a trim passed it. It also checks the manifest when a data segment starts after its position or does not continue the previous data segment, and when a chunk is missing or does not continue the previous chunk. Only a trim explains a missing or discontinuous chunk. A search that started from an older manifest may probe a chunk that a trim has since deleted, and the reader then searches again from the current manifest.
 
-A reader that reads segments more than the grace period behind compaction may find them deleted. It waits at the missing segment until it re-reads the manifest, and then continues from the chunks.
+A reader that reads segments more than the grace period behind compaction may find them deleted. It waits at the missing segment until it re-reads the manifest, and then continues from the chunks. It may also find a failed claim's fence in place of a deleted segment, step over it and reach a data segment that starts after its position. The manifest then shows its position below `compacted_before`, and it continues from the chunks as well.
 
 ## Safety of deletion
 
@@ -146,7 +148,7 @@ Deleting a segment makes its slot writable again, and a paused writer may write 
 - A writer always writes the slot after its own last commit. If another writer took that slot, it holds the fence of the claim that replaced the first writer. Fences are never deleted, so the late write gets `412` and the writer learns it is fenced.
 - A claim can pause between its manifest write and its fence while a newer writer trims and deletes. Its tail search may then take a deleted slot for free and fence it. Step 4 of the claim catches this, because the epoch has moved on.
 
-A deleted slot can therefore only be written again by a failed claim's fence or by a delayed retry of the segment's original bytes. Such a copy stays below `segment_floor`, where readers never look, and is never deleted, so it remains as an orphan object.
+A deleted slot can therefore only be written again by a failed claim's fence or by a delayed retry of the segment's original bytes. Such a copy stays below `segment_floor`, where only readers that were already past the floor look, and is never deleted, so it remains as an orphan object. A fence holds no records, so such a reader only sees a gap after it and checks the manifest.
 
 Compacted segments are deleted like trimmed ones, so the same holds for them. A deleted chunk can be created again by a delayed retry or by a writer that was fenced while compacting. Its number is below `chunk_floor`, where readers never look, so it also remains as an orphan.
 
