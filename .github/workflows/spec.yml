@@ -1,0 +1,55 @@
+name: Spec
+
+on:
+  pull_request:
+    paths:
+      - spec/protocol.qnt
+      - justfile
+      - .github/workflows/spec.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [writers, readers, claims, compaction, compactedReads, seeks, compactedSeeks]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      # TLC's verdict depends only on the model and the Quint version, so a pass is cached.
+      - id: key
+        run: echo "key=spec-check-${{ matrix.config }}-quint-$(just --evaluate quint_version)-${{ hashFiles('spec/protocol.qnt') }}" >> "$GITHUB_OUTPUT"
+      - id: passed
+        uses: actions/cache/restore@v6
+        with:
+          path: .spec-check-passed
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - if: steps.passed.outputs.cache-hit != 'true'
+        run: just spec-check ${{ matrix.config }} && touch .spec-check-passed
+      - if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .spec-check-passed
+          key: ${{ steps.key.outputs.key }}

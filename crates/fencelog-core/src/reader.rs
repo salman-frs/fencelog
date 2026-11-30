@@ -76,7 +76,8 @@ enum Purpose {
         chunk: ChunkId,
     },
     /// The reader is waiting at `segment`, or found that `segment` does not continue the
-    /// previous one. Either can mean that a trim or compaction deleted segments under it.
+    /// previous one. Either can mean that a trim or compaction deleted segments under it, and a
+    /// stale fence may since have taken the place of a deleted segment.
     Recheck {
         segment: SegmentId,
         expected_first: Option<u64>,
@@ -221,7 +222,7 @@ impl Reader {
                     }
                     Some(found) => State::ReadChunk {
                         chunk: found.at,
-                        expected_first: found.previous.map(|h| h.end_offset()),
+                        expected_first: found.first_offset,
                     },
                     None => State::SeekChunk(search),
                 };
@@ -251,7 +252,7 @@ impl Reader {
                 self.state = match search.found() {
                     Some(found) => State::Read {
                         segment: found.at,
-                        expected_first: found.previous.map(|h| h.end_offset()),
+                        expected_first: found.first_offset,
                     },
                     None => State::Seek(search),
                 };
@@ -304,7 +305,10 @@ impl Reader {
             Purpose::RecheckChunk { chunk } => Err(Error::Corrupt(format!(
                 "chunk {chunk} is missing or does not continue the chunk before it"
             ))),
-            Purpose::Recheck { segment, .. } if segment <= manifest.segment_floor => {
+            Purpose::Recheck { segment, .. }
+                if segment <= manifest.segment_floor
+                    || self.position < manifest.compacted_before =>
+            {
                 Ok(self.seek(manifest))
             }
             Purpose::Recheck {
@@ -327,11 +331,9 @@ impl Reader {
 
     fn seek(&self, manifest: &Manifest) -> State {
         if self.position < manifest.compacted_before {
-            let search =
-                Search::offset_below(manifest.chunk_floor, manifest.next_chunk, self.position);
-            State::SeekChunk(search)
+            State::SeekChunk(Search::chunks(manifest, self.position))
         } else {
-            State::Seek(Search::offset(manifest.segment_floor, self.position))
+            State::Seek(Search::segments(manifest, self.position))
         }
     }
 

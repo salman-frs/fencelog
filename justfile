@@ -22,18 +22,20 @@ deny:
 sim seeds="100000" first="0":
     FENCELOG_SIM_SEEDS={{seeds}} FENCELOG_SIM_FIRST_SEED={{first}} cargo test --release --locked -p fencelog-sim --test simulation -- --nocapture
 
-quint := "npx --yes @informalsystems/quint@0.35.0"
-spec_configs := "writers readers claims compaction compactedReads"
+quint_version := "0.35.0"
+quint := "npx --yes @informalsystems/quint@" + quint_version
+spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks"
 
 # Simulates random traces of each configuration in spec/protocol.qnt.
-spec-sim samples="10000" configs=spec_configs:
+spec-sim samples="1000" configs=spec_configs:
     #!/usr/bin/env bash
     set -euo pipefail
     for config in {{configs}}; do
-        {{quint}} run --main="$config" --max-steps=60 --max-samples={{samples}} spec/protocol.qnt
+        echo "$config"
+        {{quint}} run --verbosity=1 --main="$config" --max-steps=60 --max-samples={{samples}} spec/protocol.qnt
     done
 
-# Checks every reachable state of each configuration with TLC. Needs Java 21 or later.
+# Checks every reachable state of each configuration with TLC, which takes hours. Needs Java 21 or later.
 spec-check configs=spec_configs:
     #!/usr/bin/env bash
     set -euo pipefail
