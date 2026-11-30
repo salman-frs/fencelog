@@ -11,7 +11,7 @@ use fencelog_core::{
 
 use crate::Report;
 use crate::actor::{Actor, Observation};
-use crate::check::{FinalLog, check_final_log};
+use crate::check::{FinalLog, check_final_log, counting_segments};
 use crate::rng::Rng;
 use crate::store::SimStore;
 
@@ -25,6 +25,9 @@ struct Params {
     writer: WriterConfig,
     /// Each writer session takes one of these, so that sessions can build different chunks.
     compactions: Vec<Option<CompactionConfig>>,
+    /// Each writer session takes one of these, so that a claim fences the window of a writer
+    /// with a different depth.
+    pipeline_depths: Vec<u32>,
     reader: ReaderConfig,
     fault_rate: f64,
     slow_rate: f64,
@@ -56,6 +59,7 @@ impl Params {
             writer: WriterConfig {
                 max_batch_bytes: rng.between(16, 4096) as usize,
                 linger: rng.millis(0, 20),
+                pipeline_depth: 1,
                 deletion_grace: rng.millis(0, 2000),
                 max_fence_attempts: rng.between(1, 10) as u32,
                 compaction: None,
@@ -68,6 +72,9 @@ impl Params {
                         max_chunk_bytes: rng.between(16, 4096) as usize,
                     })
                 })
+                .collect(),
+            pipeline_depths: (0..rng.between(1, 3))
+                .map(|_| rng.pick(&[1, 1, 2, 3, 4, 8]))
                 .collect(),
             reader: ReaderConfig {
                 min_poll_delay: rng.millis(1, 10),
@@ -386,9 +393,11 @@ impl World {
         else {
             return Err("a chunk was written without compaction".into());
         };
-        let span = header.end_segment.0 - header.first_segment.0;
-        if span > chunk_segments {
-            return Err(format!("chunk {slot} replaces {span} segments"));
+        let replaced = counting_segments(&self.history.created, header)?;
+        if replaced > chunk_segments {
+            return Err(format!(
+                "chunk {slot} replaces {replaced} counting segments"
+            ));
         }
         if body.len() > max_chunk_bytes.min(MAX_SEGMENT_LEN) && !self.holds_one_segment(&chunk) {
             return Err(format!("chunk {slot} has {} bytes", body.len()));
@@ -474,8 +483,10 @@ impl World {
     fn spawn_writer(&mut self) -> usize {
         let compactions = &self.params.compactions;
         let compaction = compactions[self.rng.below(compactions.len() as u64) as usize].clone();
+        let pipeline_depth = self.rng.pick(&self.params.pipeline_depths);
         let config = WriterConfig {
             compaction,
+            pipeline_depth,
             ..self.params.writer.clone()
         };
         let claim = Claim::new(
@@ -667,6 +678,7 @@ impl World {
         let FinalLog {
             trim_before,
             records,
+            stale_segments,
         } = check_final_log(&self.store, &self.history)?;
         let read: Vec<(u64, &Bytes)> = self
             .final_records
@@ -683,6 +695,7 @@ impl World {
         }
         Ok(Report {
             trim_before,
+            stale_segments,
             log_end: trim_before + records.len() as u64,
             ..self.report
         })

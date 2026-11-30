@@ -4,11 +4,13 @@
 // after which the writer retries while the timed-out copy stays in flight and may land at any
 // point.
 // A process may pause at any point or stop for good, which also covers crashes, and nothing
-// depends on time. Compaction may replace any run of segments that starts at the segment floor,
-// which covers every chunk size.
+// depends on time. Compaction may replace any run of segments that starts at the segment floor
+// and ends at or right after a segment that counts, which covers every chunk size.
 module fencelog {
   // How many records each writer session appends.
   const APPENDS: str -> int
+  // Segment writes each writer session keeps in flight at most.
+  const DEPTH: str -> int
   const READERS: Set[str]
   const MAX_FENCE_ATTEMPTS: int
   // Kinds of writes that may time out and land later: "manifest", "segment", "chunk" and "delete".
@@ -21,9 +23,14 @@ module fencelog {
 
   pure val WRITERS = APPENDS.keys()
 
-  // No segment is ever written past this slot: each batch takes one slot, and each claim at most
-  // MAX_FENCE_ATTEMPTS.
-  pure val LAST_SLOT = WRITERS.fold(0, (slots, w) => slots + APPENDS.get(w) + MAX_FENCE_ATTEMPTS)
+  pure val MAX_DEPTH = WRITERS.fold(1, (deepest, w) => max(deepest, DEPTH.get(w)))
+
+  // No segment is ever written past this slot. Each claim fences at most MAX_FENCE_ATTEMPTS slots
+  // and the MAX_DEPTH - 1 slots after the last one, and each batch takes one slot. A claim's
+  // fence may void up to MAX_DEPTH - 1 writes in flight, which take a slot again.
+  pure val CLAIM_SLOTS = WRITERS.size() * (MAX_FENCE_ATTEMPTS + MAX_DEPTH - 1)
+  pure val LAST_SLOT =
+    WRITERS.fold(0, (slots, w) => slots + APPENDS.get(w)) + CLAIM_SLOTS * MAX_DEPTH
 
   pure val NO_OFFSET = -1
   pure val END_OF_LOG = 1000
@@ -40,13 +47,14 @@ module fencelog {
     chunkFloor: int,
     nextChunk: int,
     chunksCollectedBefore: int,
+    pipelineDepth: int,
   }
 
   type StoredManifest = NoManifest | Stored(Manifest)
 
   // A segment holds records `batch` to `batch + count - 1` of its writer, at offsets from
   // `first`. Everything except `batch` is the segment header.
-  type Segment = { slot: int, epoch: int, writer: str, first: int, count: int, batch: int }
+  type Segment = { slot: int, epoch: int, writer: str, first: int, count: int, batch: int, dependsOn: int }
 
   type MaybeSegment = Absent | Present(Segment)
 
@@ -64,6 +72,7 @@ module fencelog {
     a.writer == b.writer,
     a.first == b.first,
     a.count == b.count,
+    a.dependsOn == b.dependsOn,
   }
 
   pure def records(segment: Segment): Set[Record] =
@@ -77,7 +86,7 @@ module fencelog {
 
   // A chunk as the segment search sees it.
   pure def asSegment(chunk: Chunk): Segment =
-    { slot: chunk.num, epoch: 0, writer: "", first: chunk.first, count: chunk.count, batch: 0 }
+    { slot: chunk.num, epoch: 0, writer: "", first: chunk.first, count: chunk.count, batch: 0, dependsOn: 0 }
 
   pure def segmentsFrom(manifest: Manifest): int =
     if (manifest.trimBefore > manifest.compactedBefore) manifest.trimBefore else manifest.compactedBefore
@@ -154,6 +163,51 @@ module fencelog {
 
   pure def chunkAt(store: Store, num: int): MaybeChunk =
     if (store.chunks.keys().contains(num)) SomeChunk(store.chunks.get(num)) else NoChunk
+
+  // ---- Which segments count, as in counting.rs
+
+  // The data segments of one writer right before a slot. `Floor` is the segment floor, below which
+  // every slot counts as a data segment of any writer, and `Cut` follows a fence or an empty slot.
+  type Run = Floor | Of({ writer: str, len: int }) | Cut | Unknown
+
+  pure val UNBOUNDED = 1000
+
+  pure def counts(prior: Run, segment: Segment): bool =
+    not(isFence(segment)) and (segment.dependsOn == 0 or match prior {
+      | Floor => true
+      | Of(r) => r.writer == segment.writer and r.len >= segment.dependsOn
+      | _ => false
+    })
+
+  pure def runAfter(prior: Run, found: MaybeSegment): Run = match found {
+    | Present(segment) =>
+      if (isFence(segment)) Cut
+      else match prior {
+        | Floor => Of({ writer: segment.writer, len: UNBOUNDED })
+        | Of(r) => if (r.writer == segment.writer) Of({ ...r, len: r.len + 1 }) else Of({ writer: segment.writer, len: 1 })
+        | _ => Of({ writer: segment.writer, len: 1 })
+      }
+    | Absent => Cut
+  }
+
+  // Segment headers a process has read, by slot.
+  type Headers = int -> MaybeSegment
+
+  // The run before `segment` from the slots it depends on, or the first of them that is unread
+  // (`unread`) or empty (`empty`), each 0 if there is none.
+  type Window = { prior: Run, unread: int, empty: int }
+
+  pure def runBefore(headers: Headers, floor: int, segment: Segment): Window =
+    val start = segment.slot - segment.dependsOn
+    val init = { prior: if (start < floor) Floor else Cut, unread: 0, empty: 0 }
+    range(max(start, floor), segment.slot).foldl(init, (window, slot) =>
+      if (window.unread > 0 or window.empty > 0) window
+      else if (not(headers.keys().contains(slot))) { ...window, unread: slot }
+      else match headers.get(slot) {
+        | Absent => { ...window, empty: slot }
+        | Present(segment) => { ...window, prior: runAfter(window.prior, Present(segment)) }
+      }
+    )
 
   // ---- Segment search, as in search.rs
 
@@ -257,33 +311,52 @@ module fencelog {
 
   // ---- Processes
 
+  // A claim fences `fenceAt`, the first empty slot, and the `window - 1` slots after it. The log
+  // it takes over ends at `start`.
+  type Tail = { fenceAt: int, window: int, start: int }
+
   type ClaimStep =
     | ReadManifest
     | WriteManifest({ proposal: Manifest, expected: int })
     | CheckManifestWrite({ proposal: Manifest, expected: int })
     | FindTail({ manifest: Manifest, search: Search })
-    | FindNextOffset({ manifest: Manifest, fenceAt: int, search: Search })
-    | WriteFence({ manifest: Manifest, fence: Segment })
-    | CheckFenceWrite({ manifest: Manifest, fence: Segment })
-    | Confirm({ manifest: Manifest, fence: Segment })
+    | Locate({ manifest: Manifest, empty: int, reading: int })
+    | WriteFence({ manifest: Manifest, fencing: Tail, fence: Segment })
+    | CheckFenceWrite({ manifest: Manifest, fencing: Tail, fence: Segment })
+    | FenceWindow({ manifest: Manifest, fencing: Tail, fence: Segment })
+    | CheckWindowFence({ manifest: Manifest, fencing: Tail, fence: Segment })
+    | Confirm({ manifest: Manifest, fencing: Tail })
 
-  type Claim = { step: ClaimStep, lostFenceSlots: int }
+  // `window` is the pipeline depth of the manifest the claim replaced.
+  type Claim = { step: ClaimStep, lostFenceSlots: int, window: int, headers: Headers }
 
-  type Commit = Idle | Writing(Segment) | CheckingOwner(Segment)
+  type WriteState = Writing | CheckingOwner | StoredWrite | LostWrite
+
+  type SegmentWrite = { segment: Segment, state: WriteState }
 
   // Data segments and chunks below these are deleted once the grace period has passed.
   type Collection = { segments: int, chunks: int }
 
   type ScheduledCollection = NoCollection | Due(Collection)
 
-  // The records of the segments from the segment floor up to `cursor`, for a chunk that replaces
-  // the segments up to `end`. `first` is NO_OFFSET until a data segment was read.
-  type ChunkBuilder = { cursor: int, end: int, first: int, next: int, records: Set[Record] }
+  // The records of the counting segments from the segment floor up to `cursor`. The chunk ends
+  // at the first counting segment from `minEnd - 1` on: before it if `beforeCounting`, else
+  // after it. `first` is NO_OFFSET until a counting segment was read.
+  type ChunkBuilder = {
+    cursor: int,
+    minEnd: int,
+    beforeCounting: bool,
+    prior: Run,
+    first: int,
+    next: int,
+    records: Set[Record],
+  }
 
   type Maintenance =
     | Rest
     | FindTrimChunk({ target: int, search: Search })
     | FindTrimSegment({ target: int, search: Search })
+    | FindTrimHolder({ target: int, cursor: int, prior: Run, headers: Headers })
     | ReadForChunk(ChunkBuilder)
     | WriteChunk(Chunk)
     | CheckChunkWrite(Chunk)
@@ -294,14 +367,19 @@ module fencelog {
     | CollectChunk({ upTo: Collection, cursor: int })
 
   // `appended` records were appended, and the first `batched` of them were handed to commits.
+  // `pipeline` holds the segment writes from the first one not acknowledged, and `rewrites` the
+  // segments of void writes. `lastCommit` is the slot of the last acknowledged segment, or 0.
   type Writer = {
     manifest: Manifest,
     version: int,
+    depth: int,
     nextSegment: int,
     durable: int,
+    lastCommit: int,
     appended: int,
     batched: int,
-    commit: Commit,
+    pipeline: List[SegmentWrite],
+    rewrites: List[Segment],
     trimRequested: int,
     collection: ScheduledCollection,
     maintenance: Maintenance,
@@ -315,13 +393,14 @@ module fencelog {
   // `end` is the manifest's next chunk when the reader started reading chunks.
   type ReaderPhase =
     | Open
-    | Recheck({ segment: int, expected: int, discontinuous: bool })
+    | Recheck({ segment: int, expected: int, prior: Run, discontinuous: bool })
     | MoreChunks({ chunk: int, expected: int })
     | RecheckChunk(int)
     | SeekChunk({ search: Search, end: int })
     | ReadChunk({ chunk: int, expected: int, end: int })
     | Seek(Search)
-    | Read({ segment: int, expected: int })
+    | Read({ segment: int, expected: int, prior: Run, floor: int })
+    | Verify({ segment: Segment, expected: int, floor: int, headers: Headers })
     | Done(ReaderEnd)
 
   // Every reader starts at offset 0.
@@ -355,6 +434,7 @@ module fencelog {
     chunkFloor: 1,
     nextChunk: 1,
     chunksCollectedBefore: 1,
+    pipelineDepth: 1,
   }
 
   pure def max(a: int, b: int): int = if (a > b) a else b
@@ -370,6 +450,7 @@ module fencelog {
       chunkFloor: max(mark.chunkFloor, m.chunkFloor),
       nextChunk: max(mark.nextChunk, m.nextChunk),
       chunksCollectedBefore: max(mark.chunksCollectedBefore, m.chunksCollectedBefore),
+      pipelineDepth: m.pipelineDepth,
     }
     | NoManifest => mark
   }
@@ -379,8 +460,8 @@ module fencelog {
     | NoManifest => mark
   }
 
-  // A successful claim: its writer, epoch, fence and first offset.
-  type Claimed = { writer: str, epoch: int, fence: int, start: int }
+  // A successful claim: its writer, epoch, first fence, window and first offset.
+  type Claimed = { writer: str, epoch: int, fence: int, window: int, start: int }
 
   // What one step of a writer session changes.
   type Transition = {
@@ -399,106 +480,164 @@ module fencelog {
   pure def claiming(store: Store, claim: Claim, step: ClaimStep): Transition =
     moveTo(store, Claiming({ ...claim, step: step }))
 
-  pure def propose(w: str, current: Manifest, version: int): ClaimStep =
-    WriteManifest({ proposal: { ...current, epoch: current.epoch + 1, writer: w }, expected: version })
+  pure def propose(w: str, claim: Claim, current: Manifest, version: int): Claim = {
+    ...claim,
+    window: current.pipelineDepth,
+    step: WriteManifest({
+      proposal: { ...current, epoch: current.epoch + 1, writer: w, pipelineDepth: max(current.pipelineDepth, DEPTH.get(w)) },
+      expected: version,
+    }),
+  }
 
   pure def createLog(w: str): ClaimStep =
-    WriteManifest({ proposal: { ...noManifest, epoch: 1, writer: w }, expected: 0 })
+    WriteManifest({ proposal: { ...noManifest, epoch: 1, writer: w, pipelineDepth: DEPTH.get(w) }, expected: 0 })
 
-  pure def continueTailSearch(w: str, manifest: Manifest, search: Search): ClaimStep =
+  pure def continueTailSearch(w: str, claim: Claim, manifest: Manifest, search: Search): Session =
     if (searching(search))
-      FindTail({ manifest: manifest, search: search })
-    else match search.below {
-      | Present(last) =>
-        if (isFence(last))
-          continueOffsetSearch(w, manifest, search.above, offsetSearch(manifest.segmentFloor, END_OF_LOG))
-        else
-          writeFence(w, manifest, search.above, end(last))
-      | Absent => writeFence(w, manifest, search.above, segmentsFrom(manifest))
+      Claiming({ ...claim, step: FindTail({ manifest: manifest, search: search }) })
+    else
+      locate(w, claim, manifest, search.above)
+
+  // As locate_tail in claim.rs: the first empty slot is among those the segment before `empty`
+  // depends on, or `empty`, and the log ends with the last segment before it that counts.
+  type Located = ReadSlot(int) | LostSlots | Found(Tail)
+
+  pure def locateTail(headers: Headers, manifest: Manifest, empty: int, window: int): Located =
+    val floor = manifest.segmentFloor
+    val firstEmpty =
+      if (empty <= floor) { read: 0, slot: empty }
+      else match headers.get(empty - 1) {
+        | Present(last) =>
+          range(max(floor, last.slot - last.dependsOn), last.slot).foldl({ read: 0, slot: empty }, (acc, slot) =>
+            if (acc.read > 0 or acc.slot < empty) acc
+            else if (not(headers.keys().contains(slot))) { ...acc, read: slot }
+            else if (headers.get(slot) == Absent) { ...acc, slot: slot }
+            else acc
+          )
+        | Absent => { read: 0, slot: empty }
+      }
+    val fenceAt = firstEmpty.slot
+    // Walks back from the first empty slot to the last segment that counts.
+    val walk = range(0, fenceAt - floor).foldl({ read: 0, lost: false, start: NO_OFFSET }, (acc, i) =>
+      val slot = fenceAt - 1 - i
+      if (acc.read > 0 or acc.lost or acc.start != NO_OFFSET) acc
+      else if (not(headers.keys().contains(slot))) { ...acc, read: slot }
+      else match headers.get(slot) {
+        | Absent => { ...acc, lost: true }
+        | Present(segment) =>
+          if (isFence(segment)) acc
+          else
+            val window = runBefore(headers, floor, segment)
+            if (window.unread > 0) { ...acc, read: window.unread }
+            else if (window.empty > 0) { ...acc, lost: true }
+            else if (counts(window.prior, segment)) { ...acc, start: end(segment) }
+            else acc
+      }
+    )
+    if (firstEmpty.read > 0) ReadSlot(firstEmpty.read)
+    else if (walk.read > 0) ReadSlot(walk.read)
+    else if (walk.lost) LostSlots
+    else Found({ fenceAt: fenceAt, window: window, start: if (walk.start == NO_OFFSET) segmentsFrom(manifest) else walk.start })
+
+  pure def fenceFor(w: str, manifest: Manifest, fencing: Tail, slot: int): Segment =
+    { slot: slot, epoch: manifest.epoch, writer: w, first: fencing.start, count: 0, batch: 0, dependsOn: 0 }
+
+  // An empty slot before the first one means that a newer writer collected segments.
+  pure def locate(w: str, claim: Claim, manifest: Manifest, empty: int): Session =
+    match locateTail(claim.headers, manifest, empty, claim.window) {
+      | ReadSlot(slot) => Claiming({ ...claim, step: Locate({ manifest: manifest, empty: empty, reading: slot }) })
+      | LostSlots => Stopped
+      | Found(fencing) => Claiming({ ...claim, step: WriteFence({ manifest: manifest, fencing: fencing, fence: fenceFor(w, manifest, fencing, fencing.fenceAt) }) })
     }
 
-  pure def continueOffsetSearch(w: str, manifest: Manifest, fenceAt: int, search: Search): ClaimStep =
-    if (searching(search))
-      FindNextOffset({ manifest: manifest, fenceAt: fenceAt, search: search })
-    else match search.below {
-      | Present(lastData) => writeFence(w, manifest, fenceAt, end(lastData))
-      | Absent => writeFence(w, manifest, fenceAt, segmentsFrom(manifest))
-    }
+  // Fences the next slot of the window, or confirms the claim after the window.
+  pure def fenceWindow(w: str, claim: Claim, manifest: Manifest, fencing: Tail, slot: int): Session =
+    if (slot >= fencing.fenceAt + fencing.window)
+      Claiming({ ...claim, step: Confirm({ manifest: manifest, fencing: fencing }) })
+    else
+      Claiming({ ...claim, step: FenceWindow({ manifest: manifest, fencing: fencing, fence: fenceFor(w, manifest, fencing, slot) }) })
 
-  pure def writeFence(w: str, manifest: Manifest, slot: int, nextOffset: int): ClaimStep =
-    val fence = {
-      slot: slot,
-      epoch: manifest.epoch,
-      writer: w,
-      first: nextOffset,
-      count: 0,
-      batch: 0,
-    }
-    WriteFence({ manifest: manifest, fence: fence })
+  pure def readHeader(store: Store, claim: Claim, slot: int): Claim =
+    { ...claim, headers: claim.headers.put(slot, segmentAt(store, slot)) }
 
   pure def advanceClaim(store: Store, w: str, claim: Claim): Transition = match claim.step {
     | ReadManifest => match store.manifest {
-      | Stored(current) => claiming(store, claim, propose(w, current, store.version))
+      | Stored(current) => moveTo(store, Claiming(propose(w, claim, current, store.version)))
       | NoManifest => claiming(store, claim, createLog(w))
     }
     | WriteManifest(p) =>
       val result = apply(store, PutManifest({ body: p.proposal, expected: p.expected }))
       match result._2 {
-        | Ok => claiming(result._1, claim, continueTailSearch(w, p.proposal, tailSearch(p.proposal.segmentFloor)))
+        | Ok => moveTo(result._1, continueTailSearch(w, claim, p.proposal, tailSearch(p.proposal.segmentFloor)))
         | _ => claiming(result._1, claim, CheckManifestWrite(p))
       }
     | CheckManifestWrite(p) => match store.manifest {
       | Stored(current) =>
         if (current == p.proposal)
-          claiming(store, claim, continueTailSearch(w, p.proposal, tailSearch(p.proposal.segmentFloor)))
+          moveTo(store, continueTailSearch(w, claim, p.proposal, tailSearch(p.proposal.segmentFloor)))
         else if (current.epoch >= p.proposal.epoch)
           moveTo(store, Stopped)
         else
-          claiming(store, claim, propose(w, current, store.version))
+          moveTo(store, Claiming(propose(w, claim, current, store.version)))
       | NoManifest => moveTo(store, Stopped)
     }
     | FindTail(s) =>
       val slot = probe(s.search)
       val search = observe(s.search, slot, segmentAt(store, slot))
-      claiming(store, claim, continueTailSearch(w, s.manifest, search))
-    | FindNextOffset(s) =>
-      val slot = probe(s.search)
-      val search = observe(s.search, slot, segmentAt(store, slot))
-      claiming(store, claim, continueOffsetSearch(w, s.manifest, s.fenceAt, search))
+      moveTo(store, continueTailSearch(w, readHeader(store, claim, slot), s.manifest, search))
+    | Locate(l) =>
+      moveTo(store, locate(w, readHeader(store, claim, l.reading), l.manifest, l.empty))
     | WriteFence(f) =>
       val result = apply(store, PutSegment(f.fence))
       match result._2 {
-        | Ok => claiming(result._1, claim, Confirm(f))
+        | Ok => moveTo(result._1, fenceWindow(w, claim, f.manifest, f.fencing, f.fence.slot + 1))
         | _ => claiming(result._1, claim, CheckFenceWrite(f))
       }
     | CheckFenceWrite(f) => match segmentAt(store, f.fence.slot) {
       | Present(found) =>
         if (sameHeader(found, f.fence))
-          claiming(store, claim, Confirm(f))
+          moveTo(store, fenceWindow(w, claim, f.manifest, f.fencing, f.fence.slot + 1))
         else if (found.epoch > f.manifest.epoch or claim.lostFenceSlots + 1 >= MAX_FENCE_ATTEMPTS)
           moveTo(store, Stopped)
         else
           val search = observe(tailSearch(f.fence.slot), f.fence.slot, Present(found))
-          val lost = { ...claim, lostFenceSlots: claim.lostFenceSlots + 1 }
-          claiming(store, lost, continueTailSearch(w, f.manifest, search))
+          val lost = { ...claim, lostFenceSlots: claim.lostFenceSlots + 1, headers: Map(f.fence.slot -> Present(found)) }
+          moveTo(store, continueTailSearch(w, lost, f.manifest, search))
       | Absent => moveTo(store, Stopped)
     }
-    | Confirm(f) => match store.manifest {
+    | FenceWindow(f) =>
+      val result = apply(store, PutSegment(f.fence))
+      match result._2 {
+        | Ok => moveTo(result._1, fenceWindow(w, claim, f.manifest, f.fencing, f.fence.slot + 1))
+        | _ => claiming(result._1, claim, CheckWindowFence(f))
+      }
+    // An earlier writer's late segment write is fenced by the claim's first fence.
+    | CheckWindowFence(f) => match segmentAt(store, f.fence.slot) {
+      | Present(found) =>
+        if (found.epoch > f.manifest.epoch) moveTo(store, Stopped)
+        else moveTo(store, fenceWindow(w, claim, f.manifest, f.fencing, f.fence.slot + 1))
+      | Absent => moveTo(store, Stopped)
+    }
+    | Confirm(c) => match store.manifest {
       | Stored(current) =>
-        if (current.epoch == f.manifest.epoch and current.writer == w)
+        if (current.epoch == c.manifest.epoch and current.writer == w)
           val writer = scheduleCollection({
             manifest: current,
             version: store.version,
-            nextSegment: f.fence.slot + 1,
-            durable: f.fence.first,
+            depth: DEPTH.get(w),
+            nextSegment: c.fencing.fenceAt + c.fencing.window,
+            durable: c.fencing.start,
+            lastCommit: 0,
             appended: 0,
             batched: 0,
-            commit: Idle,
+            pipeline: List(),
+            rewrites: List(),
             trimRequested: NO_OFFSET,
             collection: NoCollection,
             maintenance: Rest,
           })
-          { ...moveTo(store, Active(writer)), claims: Set({ writer: w, epoch: current.epoch, fence: f.fence.slot, start: f.fence.first }) }
+          val claimed = { writer: w, epoch: current.epoch, fence: c.fencing.fenceAt, window: c.fencing.window, start: c.fencing.start }
+          { ...moveTo(store, Active(writer)), claims: Set(claimed) }
         else
           moveTo(store, Stopped)
       | NoManifest => moveTo(store, Stopped)
@@ -509,41 +648,90 @@ module fencelog {
 
   pure def active(store: Store, writer: Writer): Transition = moveTo(store, Active(writer))
 
-  pure def startCommit(w: str, writer: Writer): Writer =
+  pure def hasLostWrite(writer: Writer): bool =
+    writer.pipeline.select(write => write.state == LostWrite).length() > 0
+
+  pure def canWrite(w: str, writer: Writer): bool =
+    writer.pipeline.length() < DEPTH.get(w) and not(hasLostWrite(writer))
+
+  // A new segment write depends on every write in flight, since any of them may lose its slot.
+  pure def writeSegment(w: str, writer: Writer, first: int, count: int, batch: int): Writer =
     val segment = {
       slot: writer.nextSegment,
       epoch: writer.manifest.epoch,
       writer: w,
-      first: writer.durable,
-      count: writer.appended - writer.batched,
-      batch: writer.batched,
+      first: first,
+      count: count,
+      batch: batch,
+      dependsOn: writer.pipeline.length(),
     }
-    { ...writer, batched: writer.appended, commit: Writing(segment) }
+    { ...writer, nextSegment: writer.nextSegment + 1, pipeline: writer.pipeline.append({ segment: segment, state: Writing }) }
 
-  pure def committed(store: Store, writer: Writer, segment: Segment): Transition =
-    val after = { ...writer, durable: end(segment), nextSegment: segment.slot + 1, commit: Idle }
-    { ...active(store, after), acked: records(segment) }
+  // Void writes are written again before any new batch.
+  pure def startCommit(w: str, writer: Writer): Writer =
+    if (writer.rewrites.length() > 0)
+      val again = writer.rewrites.head()
+      writeSegment(w, { ...writer, rewrites: writer.rewrites.tail() }, again.first, again.count, again.batch)
+    else
+      val first =
+        if (writer.pipeline.length() == 0) writer.durable
+        else end(writer.pipeline.nth(writer.pipeline.length() - 1).segment)
+      writeSegment(w, { ...writer, batched: writer.appended }, first, writer.appended - writer.batched, writer.batched)
 
-  pure def advanceCommit(store: Store, writer: Writer): Transition = match writer.commit {
-    | Writing(segment) =>
-      val result = apply(store, PutSegment(segment))
-      match result._2 {
-        | Ok => committed(result._1, writer, segment)
-        | _ => active(result._1, { ...writer, commit: CheckingOwner(segment) })
+  // Acknowledges the stored writes at the front of the pipeline. Once the front write lost its
+  // slot and every later write finished, their segments are written again.
+  pure def settle(store: Store, writer: Writer): Transition =
+    val stored = writer.pipeline.foldl(0, (n, write) =>
+      if (n == writer.pipeline.length()) n
+      else if (writer.pipeline.nth(n).state == StoredWrite) n + 1
+      else n
+    )
+    val done = writer.pipeline.slice(0, stored)
+    val acknowledged =
+      if (stored == 0) writer
+      else
+        val last = done.nth(stored - 1).segment
+        { ...writer, durable: end(last), lastCommit: last.slot, pipeline: writer.pipeline.slice(stored, writer.pipeline.length()) }
+    val open = acknowledged.pipeline
+    val drained = open.length() > 0 and open.head().state == LostWrite and
+      open.select(write => write.state == Writing or write.state == CheckingOwner).length() == 0
+    val after =
+      if (drained)
+        { ...acknowledged, pipeline: List(), rewrites: open.foldl(List(), (segments, write) => segments.append(write.segment)).concat(acknowledged.rewrites) }
+      else
+        acknowledged
+    { ...active(store, after), acked: done.foldl(Set(), (gathered, write) => gathered.union(records(write.segment))) }
+
+  pure def withState(writer: Writer, index: int, state: WriteState): Writer =
+    { ...writer, pipeline: writer.pipeline.replaceAt(index, { ...writer.pipeline.nth(index), state: state }) }
+
+  pure def advanceWrite(store: Store, writer: Writer, index: int): Transition =
+    val write = writer.pipeline.nth(index)
+    match write.state {
+      | Writing =>
+        val result = apply(store, PutSegment(write.segment))
+        match result._2 {
+          | Ok => settle(result._1, withState(writer, index, StoredWrite))
+          | _ => active(result._1, withState(writer, index, CheckingOwner))
+        }
+      | CheckingOwner => match segmentAt(store, write.segment.slot) {
+        | Present(found) =>
+          if (sameHeader(found, write.segment))
+            settle(store, withState(writer, index, StoredWrite))
+          else if (isFence(found) and found.epoch < writer.manifest.epoch)
+            settle(store, withState(writer, index, LostWrite))
+          else
+            moveTo(store, Stopped)
+        | Absent => moveTo(store, Stopped)
       }
-    | CheckingOwner(segment) => match segmentAt(store, segment.slot) {
-      | Present(found) =>
-        if (sameHeader(found, segment))
-          committed(store, writer, segment)
-        else if (isFence(found) and found.epoch < writer.manifest.epoch)
-          val moved = { ...segment, slot: segment.slot + 1 }
-          active(store, { ...writer, nextSegment: moved.slot, commit: Writing(moved) })
-        else
-          moveTo(store, Stopped)
-      | Absent => moveTo(store, Stopped)
+      | _ => active(store, writer)
     }
-    | Idle => active(store, writer)
-  }
+
+  pure def openWrites(writer: Writer): Set[int] =
+    writer.pipeline.indices().filter(i =>
+      val state = writer.pipeline.nth(i).state
+      state == Writing or state == CheckingOwner
+    )
 
   pure def scheduleCollection(writer: Writer): Writer =
     val m = writer.manifest
@@ -553,8 +741,12 @@ module fencelog {
     else
       writer
 
-  pure def proposeUpdate(writer: Writer, proposal: Manifest): Writer =
-    { ...writer, maintenance: UpdateManifest({ proposal: proposal, expected: writer.version }) }
+  // Older writers' segment writes are all fenced, so only this writer's pipeline depth matters
+  // to the next claim.
+  pure def proposeUpdate(writer: Writer, proposal: Manifest): Writer = {
+    ...writer,
+    maintenance: UpdateManifest({ proposal: { ...proposal, pipelineDepth: writer.depth }, expected: writer.version }),
+  }
 
   pure def continueChunkTrim(writer: Writer, target: int, search: Search): Writer =
     if (searching(search))
@@ -562,24 +754,64 @@ module fencelog {
     else
       proposeUpdate(writer, { ...writer.manifest, trimBefore: target, chunkFloor: search.above })
 
-  // A new segment floor takes a new chunk number, since an earlier attempt to write the next
-  // chunk may still land.
+  // Searches for the segment that holds the last trimmed record.
   pure def continueSegmentTrim(writer: Writer, target: int, search: Search): Writer =
-    val m = writer.manifest
-    val nextChunk = if (search.above == m.segmentFloor) m.nextChunk else m.nextChunk + 1
     if (searching(search))
       { ...writer, maintenance: FindTrimSegment({ target: target, search: search }) }
     else
-      proposeUpdate(writer, {
+      val prior = if (search.above == writer.manifest.segmentFloor) Floor else Unknown
+      { ...writer, maintenance: FindTrimHolder({ target: target, cursor: search.above, prior: prior, headers: Map() }) }
+
+  // As HolderScan in counting.rs: the slot to read next, the holder, or a missing slot.
+  type Scan = { read: int, holder: int, missing: bool, cursor: int, prior: Run }
+
+  pure def scanForHolder(headers: Headers, floor: int, offset: int, cursor: int, prior: Run): Scan =
+    range(0, LAST_SLOT + 1).foldl({ read: 0, holder: 0, missing: false, cursor: cursor, prior: prior }, (scan, _) =>
+      if (scan.read > 0 or scan.holder > 0 or scan.missing) scan
+      else if (not(headers.keys().contains(scan.cursor))) { ...scan, read: scan.cursor }
+      else match headers.get(scan.cursor) {
+        | Absent => { ...scan, missing: true }
+        | Present(header) =>
+          val window = if (scan.prior == Unknown) runBefore(headers, floor, header) else { prior: scan.prior, unread: 0, empty: 0 }
+          if (window.unread > 0) { ...scan, read: window.unread }
+          else if (window.empty > 0) { ...scan, missing: true }
+          else if (counts(window.prior, header) and end(header) > offset) { ...scan, holder: scan.cursor }
+          else { ...scan, cursor: scan.cursor + 1, prior: runAfter(window.prior, Present(header)) }
+      }
+    )
+
+  // The floor moves to the holder, or right after it if it ends at the target. A new floor takes
+  // a new chunk number, since an earlier attempt to write the next chunk may still land.
+  pure def continueHolderScan(store: Store, writer: Writer, t: { target: int, cursor: int, prior: Run, headers: Headers }): Transition =
+    val m = writer.manifest
+    val scan = scanForHolder(t.headers, m.segmentFloor, t.target - 1, t.cursor, t.prior)
+    if (scan.missing)
+      moveTo(store, Stopped)
+    else if (scan.read > 0)
+      val headers = t.headers.put(scan.read, segmentAt(store, scan.read))
+      active(store, { ...writer, maintenance: FindTrimHolder({ ...t, cursor: scan.cursor, prior: scan.prior, headers: headers }) })
+    else
+      val holder = t.headers.get(scan.holder)
+      val floor = match holder { | Present(h) => if (end(h) == t.target) h.slot + 1 else h.slot | Absent => 0 }
+      val nextChunk = if (floor == m.segmentFloor) m.nextChunk else m.nextChunk + 1
+      active(store, proposeUpdate(writer, {
         ...m,
-        trimBefore: target,
-        segmentFloor: search.above,
+        trimBefore: t.target,
+        segmentFloor: floor,
         chunkFloor: nextChunk,
         nextChunk: nextChunk,
-      })
+      }))
 
-  pure def startCompaction(writer: Writer, end: int): Writer =
-    val builder = { cursor: writer.manifest.segmentFloor, end: end, first: NO_OFFSET, next: 0, records: Set() }
+  pure def startCompaction(writer: Writer, minEnd: int, beforeCounting: bool): Writer =
+    val builder = {
+      cursor: writer.manifest.segmentFloor,
+      minEnd: minEnd,
+      beforeCounting: beforeCounting,
+      prior: Floor,
+      first: NO_OFFSET,
+      next: 0,
+      records: Set(),
+    }
     { ...writer, maintenance: ReadForChunk(builder) }
 
   pure def writeChunk(writer: Writer, builder: ChunkBuilder): Writer =
@@ -643,6 +875,7 @@ module fencelog {
   pure def trimming(writer: Writer): bool = match writer.maintenance {
     | FindTrimChunk(_) => true
     | FindTrimSegment(_) => true
+    | FindTrimHolder(_) => true
     | UpdateManifest(p) => p.proposal.trimBefore > writer.manifest.trimBefore
     | CheckManifestUpdate(p) => p.proposal.trimBefore > writer.manifest.trimBefore
     | _ => false
@@ -654,34 +887,39 @@ module fencelog {
     val after = { ...writer, trimRequested: NO_OFFSET }
     if (target <= m.trimBefore)
       after
-    else if (target < m.compactedBefore)
+    else if (target <= m.compactedBefore)
       continueChunkTrim(after, target, chunkSearch(m, target))
     else
-      continueSegmentTrim(after, target, segmentSearch(m, target))
+      continueSegmentTrim(after, target, segmentSearch(m, target - 1))
 
-  // Takes the segment at the builder's cursor, which must continue the segments before it.
+  // Takes the segment at the builder's cursor if it counts, which must then continue the counting
+  // segments before it.
   pure def readForChunk(store: Store, writer: Writer, builder: ChunkBuilder): Transition =
     match segmentAt(store, builder.cursor) {
       | Present(segment) =>
-        val first = if (builder.first == NO_OFFSET) segment.first else builder.first
+        val counting = counts(builder.prior, segment)
+        val atEnd = counting and builder.cursor + 1 >= builder.minEnd
         val continues =
           if (builder.first == NO_OFFSET) segment.first <= segmentsFrom(writer.manifest)
           else segment.first == builder.next
+        val passed = { ...builder, cursor: builder.cursor + 1, prior: runAfter(builder.prior, Present(segment)) }
         val taken =
-          if (isFence(segment)) { ...builder, cursor: builder.cursor + 1 }
-          else {
-            cursor: builder.cursor + 1,
-            end: builder.end,
-            first: first,
-            next: end(segment),
-            records: builder.records.union(records(segment)),
-          }
-        if (not(isFence(segment)) and not(continues))
+          if (counting)
+            {
+              ...passed,
+              first: if (builder.first == NO_OFFSET) segment.first else builder.first,
+              next: end(segment),
+              records: builder.records.union(records(segment)),
+            }
+          else passed
+        if (atEnd and builder.beforeCounting and builder.records != Set())
+          active(store, writeChunk(writer, builder))
+        else if (counting and not(continues))
           moveTo(store, Stopped)
-        else if (taken.cursor < taken.end)
-          active(store, { ...writer, maintenance: ReadForChunk(taken) })
-        else
+        else if (atEnd)
           active(store, writeChunk(writer, taken))
+        else
+          active(store, { ...writer, maintenance: ReadForChunk(taken) })
       | Absent => moveTo(store, Stopped)
     }
 
@@ -695,6 +933,7 @@ module fencelog {
       }
     | FindTrimSegment(t) =>
       active(store, continueSegmentTrim(writer, t.target, observe(t.search, slot, segmentAt(store, slot))))
+    | FindTrimHolder(t) => continueHolderScan(store, writer, t)
     | ReadForChunk(builder) => readForChunk(store, writer, builder)
     | WriteChunk(chunk) =>
       val result = apply(store, PutChunk(chunk))
@@ -764,7 +1003,7 @@ module fencelog {
       | Recheck(r) =>
         if (r.segment <= manifest.segmentFloor or reader.position < manifest.compactedBefore) seek(reader, manifest)
         else if (r.discontinuous) { ...reader, phase: Done(Corrupt) }
-        else { ...reader, phase: Read({ segment: r.segment, expected: r.expected }) }
+        else { ...reader, phase: Read({ segment: r.segment, expected: r.expected, prior: r.prior, floor: manifest.segmentFloor }) }
       | MoreChunks(m) =>
         if (m.chunk < manifest.nextChunk)
           { ...reader, phase: ReadChunk({ chunk: m.chunk, expected: m.expected, end: manifest.nextChunk }) }
@@ -781,8 +1020,25 @@ module fencelog {
     delivered: fresh.filter(r => r._1 >= reader.position).fold(reader.delivered, (d, r) => d.put(r._1, r._2)),
   }
 
-  pure def deliver(reader: Reader, segment: Segment): Reader =
-    { ...take(reader, records(segment), end(segment)), phase: Read({ segment: segment.slot + 1, expected: end(segment) }) }
+  // Only a segment that counts delivers records.
+  pure def classify(reader: Reader, segment: Segment, expected: int, prior: Run, floor: int): Reader =
+    val following = { segment: segment.slot + 1, expected: expected, prior: runAfter(prior, Present(segment)), floor: floor }
+    if (not(counts(prior, segment)))
+      { ...reader, phase: Read(following) }
+    else if (segment.first > reader.position or (expected != NO_OFFSET and expected != segment.first))
+      { ...reader, phase: Recheck({ segment: segment.slot, expected: expected, prior: prior, discontinuous: true }) }
+    else
+      { ...take(reader, records(segment), end(segment)), phase: Read({ ...following, expected: end(segment) }) }
+
+  // Reads the slots `segment` depends on, one per step, or waits at the first empty one.
+  pure def verify(reader: Reader, segment: Segment, expected: int, floor: int, headers: Headers): Reader =
+    val window = runBefore(headers, floor, segment)
+    if (window.unread > 0)
+      { ...reader, phase: Verify({ segment: segment, expected: expected, floor: floor, headers: headers }) }
+    else if (window.empty > 0)
+      { ...reader, phase: Read({ segment: window.empty, expected: expected, prior: Unknown, floor: floor }) }
+    else
+      classify(reader, segment, expected, window.prior, floor)
 
   pure def afterChunk(reader: Reader, r: { chunk: int, expected: int, end: int }, expected: int): Reader =
     if (r.chunk + 1 < r.end)
@@ -825,17 +1081,18 @@ module fencelog {
       if (searching(after))
         { ...reader, phase: Seek(after) }
       else
-        { ...reader, phase: Read({ segment: after.above, expected: startOffset(after) }) }
+        val prior = if (after.above == after.floor) Floor else Unknown
+        { ...reader, phase: Read({ segment: after.above, expected: NO_OFFSET, prior: prior, floor: after.floor }) }
     | Read(r) => match segmentAt(store, r.segment) {
       | Present(segment) =>
-        if (isFence(segment))
-          { ...reader, phase: Read({ ...r, segment: r.segment + 1 }) }
-        else if (segment.first > reader.position or (r.expected != NO_OFFSET and r.expected != segment.first))
-          { ...reader, phase: Recheck({ segment: r.segment, expected: r.expected, discontinuous: true }) }
-        else
-          deliver(reader, segment)
-      | Absent => { ...reader, phase: Recheck({ segment: r.segment, expected: r.expected, discontinuous: false }) }
+        if (r.prior != Unknown) classify(reader, segment, r.expected, r.prior, r.floor)
+        else if (segment.dependsOn == 0) classify(reader, segment, r.expected, Cut, r.floor)
+        else verify(reader, segment, r.expected, r.floor, Map())
+      | Absent => { ...reader, phase: Recheck({ segment: r.segment, expected: r.expected, prior: r.prior, discontinuous: false }) }
     }
+    | Verify(v) =>
+      val reading = runBefore(v.headers, v.floor, v.segment).unread
+      verify(reader, v.segment, v.expected, v.floor, v.headers.put(reading, segmentAt(store, reading)))
     | Done(_) => reader
     // The remaining phases read the manifest.
     | _ => match store.manifest {
@@ -853,10 +1110,13 @@ module fencelog {
     | Claiming(claim) => match claim.step {
       | WriteManifest(p) => Set(PutManifest({ body: p.proposal, expected: p.expected }))
       | WriteFence(f) => Set(PutSegment(f.fence))
+      | FenceWindow(f) => Set(PutSegment(f.fence))
       | _ => Set()
     }
     | Active(writer) =>
-      val commit = match writer.commit { | Writing(segment) => Set(PutSegment(segment)) | _ => Set() }
+      val commit = writer.pipeline.select(write => write.state == Writing).foldl(Set(), (writes, write) =>
+        writes.union(Set(PutSegment(write.segment)))
+      )
       val maintenance = match writer.maintenance {
         | UpdateManifest(p) => Set(PutManifest({ body: p.proposal, expected: p.expected }))
         | Delete(d) => Set(DeleteSegment(d.cursor))
@@ -872,9 +1132,22 @@ module fencelog {
   pure def localSteps(w: str, writer: Writer): Set[Writer] =
     val trimTargets = (writer.manifest.trimBefore + 1).to(writer.durable)
     val idle = writer.maintenance == Rest
+    // Compaction reads up to an acknowledged segment, which counts.
+    val canCompact = COMPACTION and idle and writer.trimRequested == NO_OFFSET and writer.lastCommit > 0
+    val chunkStart = writer.manifest.segmentFloor + 1
+    val compactions =
+      if (canCompact)
+        chunkStart.to(writer.lastCommit + 1).map(minEnd => startCompaction(writer, minEnd, false)).union(
+          chunkStart.to(writer.lastCommit).map(minEnd => startCompaction(writer, minEnd, true))
+        )
+      else
+        Set()
     Set(
       if (writer.appended < APPENDS.get(w)) Set({ ...writer, appended: writer.appended + 1 }) else Set(),
-      if (writer.commit == Idle and writer.appended > writer.batched) Set(startCommit(w, writer)) else Set(),
+      if (canWrite(w, writer) and (writer.rewrites.length() > 0 or writer.appended > writer.batched))
+        Set(startCommit(w, writer))
+      else
+        Set(),
       trimTargets.map(target => { ...writer, trimRequested: max(writer.trimRequested, target) }),
       if (idle and writer.trimRequested != NO_OFFSET) Set(startTrim(writer)) else Set(),
       // Deletion waits for a grace period, which may end at any point.
@@ -886,10 +1159,7 @@ module fencelog {
             Set()
         | NoCollection => Set()
       },
-      if (COMPACTION and idle and writer.trimRequested == NO_OFFSET)
-        (writer.manifest.segmentFloor + 1).to(writer.nextSegment).map(end => startCompaction(writer, end))
-      else
-        Set(),
+      compactions,
       // The maintenance lane gives up once its retries fail, and fails the trim in progress.
       if (not(idle))
         Set({ ...writer, maintenance: Rest, trimRequested: if (trimming(writer)) NO_OFFSET else writer.trimRequested })
@@ -910,7 +1180,7 @@ module fencelog {
     closure.reached
 
   pure def storeSteps(store: Store, w: str, writer: Writer): Set[Transition] = Set(
-    when(writer.commit != Idle, advanceCommit(store, writer)),
+    openWrites(writer).map(index => advanceWrite(store, writer, index)),
     if (writer.maintenance == Rest) Set()
     else maintenanceProbes(writer).map(slot => advanceMaintenance(store, w, writer, slot)),
   ).flatten()
@@ -984,7 +1254,7 @@ module fencelog {
 
   action init = all {
     store' = emptyStore,
-    sessions' = WRITERS.mapBy(_ => Claiming({ step: ReadManifest, lostFenceSlots: 0 })),
+    sessions' = WRITERS.mapBy(_ => Claiming({ step: ReadManifest, lostFenceSlots: 0, window: 1, headers: Map() })),
     readers' = READERS.mapBy(_ => { position: 0, phase: Open, delivered: Map() }),
     acked' = Set(),
     claims' = Set(),
@@ -1010,6 +1280,19 @@ module fencelog {
 
   val liveData: Set[Segment] = liveSegments.filter(s => not(isFence(s)))
 
+  // The rule from the format spec, read straight off the store.
+  pure def countsInStore(store: Store, floor: int, segment: Segment): bool =
+    not(isFence(segment)) and max(floor, segment.slot - segment.dependsOn).to(segment.slot - 1).forall(slot =>
+      match segmentAt(store, slot) {
+        | Present(before) => not(isFence(before)) and before.writer == segment.writer
+        | Absent => false
+      }
+    )
+
+  val liveCounting: Set[Segment] = liveData.filter(d => countsInStore(store, manifest.segmentFloor, d))
+
+  val liveStale: Set[Segment] = liveData.exclude(liveCounting)
+
   val liveChunkNumbers: Set[int] = manifest.chunkFloor.to(manifest.nextChunk - 1)
 
   val liveChunks: Set[Chunk] =
@@ -1018,7 +1301,7 @@ module fencelog {
   val liveChunkData: Set[Chunk] = liveChunks.filter(c => c.count > 0)
 
   val liveRecords: Set[Record] =
-    val inSegments = liveData.fold(Set(), (acc, s) => acc.union(records(s)))
+    val inSegments = liveCounting.fold(Set(), (acc, s) => acc.union(records(s)))
     val inChunks = liveChunks.fold(Set(), (acc, c) => acc.union(c.records))
     inSegments.union(inChunks).filter(r => r._1 >= manifest.trimBefore)
 
@@ -1047,11 +1330,17 @@ module fencelog {
 
   invariant segmentsStayWithinLastSlot = store.segments.keys().forall(slot => slot <= LAST_SLOT)
 
-  // 1. Offsets are unique, increasing and without gaps.
+  // 1. Offsets are unique, increasing and without gaps. Every slot before a segment that counts
+  // holds a segment, and a data segment that does not count starts past the log before it, so
+  // that a search by offset never passes the segment that holds the offset.
   invariant offsetsAreUniqueAndGapless = and {
-    liveSegments.forall(s => s.slot == manifest.segmentFloor or store.segments.keys().contains(s.slot - 1)),
-    liveData.forall(d =>
-      val before = liveData.filter(e => e.slot < d.slot)
+    liveCounting.forall(d => manifest.segmentFloor.to(d.slot - 1).forall(slot => store.segments.keys().contains(slot))),
+    liveStale.forall(s =>
+      liveCounting.forall(d => d.slot < s.slot implies end(d) < s.first) and
+      (liveChunkData != Set() implies manifest.compactedBefore < s.first)
+    ),
+    liveCounting.forall(d =>
+      val before = liveCounting.filter(e => e.slot < d.slot)
       if (before != Set())
         before.exists(e => end(e) == d.first and before.forall(o => o.slot <= e.slot))
       else if (liveChunkData != Set())
@@ -1059,7 +1348,7 @@ module fencelog {
       else
         d.first <= manifest.trimBefore
     ),
-    liveData != Set() implies liveData.exists(d => end(d) >= manifest.trimBefore),
+    liveCounting != Set() implies liveCounting.exists(d => end(d) >= manifest.trimBefore),
     oneToOne(liveRecords),
     oneToOne(acked),
     // A writer starts after every record of an earlier epoch.
@@ -1102,8 +1391,8 @@ module fencelog {
   // 3. A fenced writer never commits or trims. Its commits come before the fence of every later
   // claim, its data never follows a newer epoch, and the manifest never goes back.
   invariant fencedWritersCannotWrite = and {
-    liveData.forall(d => claims.forall(c => c.epoch > d.epoch implies d.slot < c.fence)),
-    liveData.forall(d => liveSegments.forall(s => s.slot < d.slot implies s.epoch <= d.epoch)),
+    liveCounting.forall(d => claims.forall(c => c.epoch > d.epoch implies d.slot < c.fence)),
+    liveCounting.forall(d => liveSegments.forall(s => s.slot < d.slot implies s.epoch <= d.epoch)),
     manifest.epoch == highWater.epoch,
     manifest.trimBefore == highWater.trimBefore,
     manifest.compactedBefore == highWater.compactedBefore,
@@ -1127,7 +1416,7 @@ module fencelog {
 
   // ---- Observations, which show that the checks above cover the hard cases
 
-  observation readerPassesLostClaim = liveData.exists(d =>
+  observation readerPassesLostClaim = liveCounting.exists(d =>
     val fenced = liveSegments.exists(f => f.slot == d.slot - 1 and isFence(f) and f.epoch < d.epoch)
     fenced and READERS.exists(r => readers.get(r).position >= end(d))
   )
@@ -1139,18 +1428,18 @@ module fencelog {
   observation lateWriteRestoresCollectedSegment =
     store.segments.keys().exists(s => s < manifest.segmentsCollectedBefore and not(isFence(store.segments.get(s))))
 
-  observation batchMovesPastLostClaim = liveData.exists(d =>
+  observation batchMovesPastLostClaim = liveCounting.exists(d =>
     liveSegments.exists(f => f.slot == d.slot - 1 and isFence(f) and f.epoch < d.epoch and f.writer != d.writer)
   )
 
   observation staleFenceInLiveLog = liveSegments.exists(f =>
-    val before = liveData.filter(d => d.slot < f.slot)
+    val before = liveCounting.filter(d => d.slot < f.slot)
     isFence(f) and f.first != before.fold(segmentsFrom(manifest), (offset, d) => max(offset, end(d)))
   )
 
   observation readerReadsChunksThenSegments = READERS.exists(r =>
     val reader = readers.get(r)
-    liveChunkData.exists(c => c.first == 0) and liveData.exists(d => reader.position >= end(d))
+    liveChunkData.exists(c => c.first == 0) and liveCounting.exists(d => reader.position >= end(d))
   )
 
   observation compactedSegmentsAreCollected =
@@ -1159,11 +1448,27 @@ module fencelog {
   observation trimSkipsAChunkNumber = manifest.nextChunk > 1 and not(store.chunks.keys().contains(manifest.nextChunk - 1))
 
   observation chunkInDeadNumber = store.chunks.keys().exists(c => c < manifest.chunkFloor)
+
+  observation pipelinedSegmentCounts = liveCounting.exists(d => d.dependsOn > 0)
+
+  observation staleSegmentInLiveLog = liveStale != Set()
+
+  observation readerPassesStaleSegment = liveStale.exists(s =>
+    READERS.exists(r => liveCounting.exists(d => d.slot > s.slot and readers.get(r).position >= end(d)))
+  )
+
+  observation writerRewritesVoidWrites = WRITERS.exists(w => match sessions.get(w) {
+    | Active(writer) => writer.rewrites.length() > 0
+    | _ => false
+  })
+
+  observation claimFencesAWindow = claims.exists(c => c.window > 1)
 }
 
 module writers {
   import fencelog(
     APPENDS = Map("a" -> 1, "b" -> 1),
+    DEPTH = Map("a" -> 1, "b" -> 1),
     READERS = Set(),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "segment", "chunk", "delete"),
@@ -1175,6 +1480,7 @@ module writers {
 module readers {
   import fencelog(
     APPENDS = Map("a" -> 2, "b" -> 1),
+    DEPTH = Map("a" -> 1, "b" -> 1),
     READERS = Set("r"),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
@@ -1186,6 +1492,7 @@ module readers {
 module claims {
   import fencelog(
     APPENDS = Map("a" -> 1, "b" -> 0, "c" -> 0, "d" -> 0),
+    DEPTH = Map("a" -> 1, "b" -> 1, "c" -> 1, "d" -> 1),
     READERS = Set(),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
@@ -1197,6 +1504,7 @@ module claims {
 module compaction {
   import fencelog(
     APPENDS = Map("a" -> 2),
+    DEPTH = Map("a" -> 1),
     READERS = Set(),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "chunk"),
@@ -1208,6 +1516,7 @@ module compaction {
 module compactedReads {
   import fencelog(
     APPENDS = Map("a" -> 2),
+    DEPTH = Map("a" -> 1),
     READERS = Set("r"),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
@@ -1219,6 +1528,7 @@ module compactedReads {
 module seeks {
   import fencelog(
     APPENDS = Map("a" -> 1, "b" -> 1),
+    DEPTH = Map("a" -> 1, "b" -> 1),
     READERS = Set("r"),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
@@ -1230,10 +1540,59 @@ module seeks {
 module compactedSeeks {
   import fencelog(
     APPENDS = Map("a" -> 2),
+    DEPTH = Map("a" -> 1),
     READERS = Set("r"),
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = true,
     ANY_PROBE_ORDER = true,
+  ).*
+}
+
+module pipelines {
+  import fencelog(
+    APPENDS = Map("a" -> 2, "b" -> 1),
+    DEPTH = Map("a" -> 2, "b" -> 1),
+    READERS = Set(),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set("segment"),
+    COMPACTION = false,
+    ANY_PROBE_ORDER = false,
+  ).*
+}
+
+module pipelinedReads {
+  import fencelog(
+    APPENDS = Map("a" -> 2, "b" -> 1),
+    DEPTH = Map("a" -> 2, "b" -> 1),
+    READERS = Set("r"),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set(),
+    COMPACTION = false,
+    ANY_PROBE_ORDER = false,
+  ).*
+}
+
+module pipelinedCompaction {
+  import fencelog(
+    APPENDS = Map("a" -> 2, "b" -> 1),
+    DEPTH = Map("a" -> 2, "b" -> 1),
+    READERS = Set(),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set(),
+    COMPACTION = true,
+    ANY_PROBE_ORDER = false,
+  ).*
+}
+
+module wideWindow {
+  import fencelog(
+    APPENDS = Map("a" -> 3, "b" -> 2),
+    DEPTH = Map("a" -> 3, "b" -> 1),
+    READERS = Set(),
+    MAX_FENCE_ATTEMPTS = 2,
+    LATE_WRITES = Set(),
+    COMPACTION = false,
+    ANY_PROBE_ORDER = false,
   ).*
 }

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::counting::{HolderScan, Run, Scan};
 use crate::format::{
     CHUNK_HEADER_LEN, Chunk, ChunkHeader, ChunkId, MAX_RECORD_LEN, MAX_SEGMENT_LEN, Manifest,
     SEGMENT_HEADER_LEN, Segment, SegmentHeader, SegmentId, WriterId, stored_record_len,
@@ -29,12 +30,16 @@ pub enum WriterEvent {
 /// The owner of a log, created by a successful [`crate::Claim`].
 ///
 /// Appends are grouped into batches, and each batch is committed by creating the next segment.
-/// Only one segment write is in flight at a time, and appends that arrive meanwhile are split
-/// into segments of at most [`WriterConfig::max_batch_bytes`]. Trims, compaction and deletions
-/// run on a second lane so they never delay commits. Only [`Error::Fenced`] and
-/// [`Error::Corrupt`] from that lane stop the writer. After any other failure it waits
-/// [`RetryPolicy::max_backoff`] and starts over, failing the trim in progress but not the
-/// compaction or deletion, which are tried again.
+/// Up to [`WriterConfig::pipeline_depth`] segment writes are in flight at once, and appends that
+/// arrive meanwhile are split into segments of at most [`WriterConfig::max_batch_bytes`]. A
+/// segment is acknowledged once it and every segment before it are stored. If a write finds its
+/// slot taken by the fence of a claim that lost to this writer, every later write in flight is
+/// void: the writer waits for all of them to finish and writes their batches again after them.
+///
+/// Trims, compaction and deletions run on a separate lane so they never delay commits. Only
+/// [`Error::Fenced`] and [`Error::Corrupt`] from that lane stop the writer. After any other
+/// failure it waits [`RetryPolicy::max_backoff`] and starts over, failing the trim in progress
+/// but not the compaction or deletion, which are tried again.
 ///
 /// [`RetryPolicy::max_backoff`]: crate::RetryPolicy::max_backoff
 pub struct Writer {
@@ -48,11 +53,15 @@ pub struct Writer {
 
     next_segment: SegmentId,
     durable_offset: u64,
+    /// Slot of the last acknowledged segment.
+    last_commit: Option<SegmentId>,
     next_offset: u64,
     last_commit_at: Duration,
     batch: Batch,
-    commit: Commit,
-    commit_lane: Lane,
+    /// Segment writes from the first one that is not acknowledged, in slot order.
+    pipeline: VecDeque<SegmentWrite>,
+    /// Segments whose writes were void, to be written again in this order.
+    rewrites: VecDeque<Segment>,
 
     trim_requested: Option<u64>,
     collection: Option<ScheduledCollection>,
@@ -98,10 +107,25 @@ impl Batch {
     }
 }
 
-enum Commit {
-    Idle,
-    Writing(Segment),
-    CheckingOwner(Segment),
+struct SegmentWrite {
+    segment: Segment,
+    lane: Lane,
+    state: WriteState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Writing,
+    CheckingOwner,
+    Stored,
+    /// A claim that lost to this writer fenced the slot first.
+    Lost,
+}
+
+impl WriteState {
+    fn is_finished(self) -> bool {
+        matches!(self, WriteState::Stored | WriteState::Lost)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,8 +142,8 @@ struct Collection {
 }
 
 /// Trims, compaction and deletions. Deletion keeps fence segments: a writer that was fenced
-/// while paused may still try to create the segment right after its last commit, and that slot
-/// always holds the fence of the claim that followed it.
+/// while paused may still try to create a segment it had in flight, and the claim that followed
+/// it fenced every such slot.
 enum Maintenance {
     Idle,
     Paused {
@@ -132,6 +156,11 @@ enum Maintenance {
     FindTrimSegment {
         target: u64,
         search: Search<SegmentHeader>,
+    },
+    FindTrimHolder {
+        target: u64,
+        scan: HolderScan,
+        reading: SegmentId,
     },
     ReadForChunk(ChunkBuilder),
     WriteChunk(ChunkHeader),
@@ -152,13 +181,16 @@ enum Maintenance {
     },
 }
 
-/// The records of the segments from the segment floor up to `cursor`, which go into the next
-/// chunk.
+/// The records of the counting segments from the segment floor up to `cursor`, which go into the
+/// next chunk. A chunk ends right after a segment that counts, or right before one that does not
+/// fit, so the segment floor always holds or follows a segment that counts.
 struct ChunkBuilder {
     cursor: SegmentId,
-    end: SegmentId,
+    /// The chunk ends after the first counting segment from here on.
+    min_end: SegmentId,
     max_len: usize,
     len: usize,
+    run: Run,
     first_offset: Option<u64>,
     next_offset: u64,
     records: Vec<Bytes>,
@@ -169,24 +201,27 @@ impl ChunkBuilder {
         self.records.is_empty() || self.len + stored_records_len(&segment.records) <= self.max_len
     }
 
-    /// Takes the records of the segment at `cursor`, which must continue the earlier ones.
-    fn add(&mut self, segment: Segment, segments_from: u64) -> Result<(), Error> {
+    /// Takes the records of the segment at `cursor` if it counts, which must continue the
+    /// earlier ones.
+    fn add(&mut self, segment: Segment, counts: bool, segments_from: u64) -> Result<(), Error> {
         let header = &segment.header;
-        if !header.is_fence() {
-            let continues = match self.first_offset {
-                Some(_) => header.first_offset == self.next_offset,
-                None => header.first_offset <= segments_from,
-            };
-            // Only a newer writer changes the segments between the floor and this writer's tail.
-            if !continues {
-                return Err(Error::Fenced);
-            }
-            self.first_offset.get_or_insert(header.first_offset);
-            self.next_offset = header.end_offset();
-            self.len += stored_records_len(&segment.records);
-            self.records.extend(segment.records);
-        }
+        self.run = self.run.after(Some(header));
         self.cursor = self.cursor.next();
+        if !counts {
+            return Ok(());
+        }
+        let continues = match self.first_offset {
+            Some(_) => header.first_offset == self.next_offset,
+            None => header.first_offset <= segments_from,
+        };
+        // Only a newer writer changes the segments between the floor and this writer's tail.
+        if !continues {
+            return Err(Error::Fenced);
+        }
+        self.first_offset.get_or_insert(header.first_offset);
+        self.next_offset = header.end_offset();
+        self.len += stored_records_len(&segment.records);
+        self.records.extend(segment.records);
         Ok(())
     }
 }
@@ -201,12 +236,15 @@ struct Proposal {
 }
 
 impl Writer {
+    /// Starts writing at `next_segment`, where every earlier segment write of every earlier
+    /// writer is finished or fenced, and the log ends at `next_offset`.
     pub(crate) fn new(
         config: WriterConfig,
         writer_id: WriterId,
         manifest: Manifest,
         manifest_version: Version,
-        fence: &SegmentHeader,
+        next_segment: SegmentId,
+        next_offset: u64,
         now: Duration,
     ) -> Writer {
         let mut writer = Writer {
@@ -217,13 +255,14 @@ impl Writer {
             outbox: Outbox::default(),
             events: VecDeque::new(),
             stopped: None,
-            next_segment: fence.segment.next(),
-            durable_offset: fence.first_offset,
-            next_offset: fence.first_offset,
+            next_segment,
+            durable_offset: next_offset,
+            last_commit: None,
+            next_offset,
             last_commit_at: now,
             batch: Batch::default(),
-            commit: Commit::Idle,
-            commit_lane: Lane::default(),
+            pipeline: VecDeque::new(),
+            rewrites: VecDeque::new(),
             trim_requested: None,
             collection: None,
             maintenance: Maintenance::Idle,
@@ -287,26 +326,29 @@ impl Writer {
         if self.stopped.is_some() {
             return None;
         }
-        let batch_due = (matches!(self.commit, Commit::Idle) && !self.batch.records.is_empty())
-            .then(|| self.batch_deadline());
+        let batch_due =
+            (self.can_write() && self.rewrites.is_empty() && !self.batch.records.is_empty())
+                .then(|| self.batch_deadline());
         let maintenance_due = match self.maintenance {
             Maintenance::Idle => self.collection.map(|c| c.at),
             Maintenance::Paused { until } => Some(until),
             _ => None,
         };
-        earliest([
-            self.commit_lane.deadline(),
+        let commit_retries = self.pipeline.iter().map(|write| write.lane.deadline());
+        earliest(commit_retries.chain([
             self.maintenance_lane.deadline(),
             batch_due,
             maintenance_due,
-        ])
+        ]))
     }
 
     pub fn handle_timeout(&mut self, now: Duration) {
         if self.stopped.is_some() {
             return;
         }
-        self.commit_lane.handle_timeout(now, &mut self.outbox);
+        for write in &mut self.pipeline {
+            write.lane.handle_timeout(now, &mut self.outbox);
+        }
         self.maintenance_lane.handle_timeout(now, &mut self.outbox);
         self.make_progress(now);
     }
@@ -315,9 +357,10 @@ impl Writer {
         if self.stopped.is_some() {
             return;
         }
-        let outcome = if self.commit_lane.owns(id) {
-            match self.commit_lane.complete(result, now, &self.config.retry) {
-                Completion::Done(result) => self.on_commit_result(result, now),
+        let outcome = if let Some(index) = self.pipeline.iter().position(|w| w.lane.owns(id)) {
+            let write = &mut self.pipeline[index];
+            match write.lane.complete(result, now, &self.config.retry) {
+                Completion::Done(result) => self.on_write_result(index, result),
                 Completion::Retrying => Ok(()),
             }
         } else if self.maintenance_lane.owns(id) {
@@ -338,8 +381,16 @@ impl Writer {
     }
 
     fn make_progress(&mut self, now: Duration) {
-        if matches!(self.commit, Commit::Idle) && self.batch_is_due(now) {
-            self.write_batch();
+        self.acknowledge_stored(now);
+        self.restart_after_lost_slot();
+        while self.can_write() {
+            if let Some(segment) = self.rewrites.pop_front() {
+                self.write_segment(segment.records, segment.header.first_offset);
+            } else if self.batch_is_due(now) {
+                self.write_batch();
+            } else {
+                break;
+            }
         }
         if let Maintenance::Paused { until } = self.maintenance
             && until <= now
@@ -349,6 +400,11 @@ impl Writer {
         if matches!(self.maintenance, Maintenance::Idle) {
             self.start_maintenance(now);
         }
+    }
+
+    fn can_write(&self) -> bool {
+        let lost_slot = self.pipeline.iter().any(|w| w.state == WriteState::Lost);
+        !lost_slot && self.pipeline.len() < self.config.pipeline_depth() as usize
     }
 
     fn batch_is_due(&self, now: Duration) -> bool {
@@ -369,68 +425,102 @@ impl Writer {
 
     fn write_batch(&mut self) {
         let records = self.batch.take_segment(self.max_segment_len());
-        let record_count =
-            u32::try_from(records.len()).expect("a segment holds fewer than 2^32 records");
+        let first_offset = self.pipeline.back().map_or(self.durable_offset, |write| {
+            write.segment.header.end_offset()
+        });
+        self.write_segment(records, first_offset);
+    }
+
+    /// Writes the next slot. It depends on every write in flight, since any of them may still
+    /// lose its slot.
+    fn write_segment(&mut self, records: Vec<Bytes>, first_offset: u64) {
         let header = SegmentHeader {
             log_id: self.manifest.log_id,
             segment: self.next_segment,
             epoch: self.manifest.epoch,
             writer_id: self.writer_id,
-            first_offset: self.durable_offset,
-            record_count,
+            first_offset,
+            record_count: u32::try_from(records.len())
+                .expect("a segment holds fewer than 2^32 records"),
+            depends_on: u32::try_from(self.pipeline.len()).expect("the pipeline depth fits in u32"),
         };
-        self.write_segment(Segment { header, records });
-    }
-
-    fn write_segment(&mut self, segment: Segment) {
+        let segment = Segment { header, records };
+        let mut lane = Lane::default();
         let op = Op::PutSegment {
             segment: segment.header.segment,
             body: segment.encode(),
         };
-        self.commit_lane.start(op, &mut self.outbox);
-        self.commit = Commit::Writing(segment);
+        lane.start(op, &mut self.outbox);
+        self.next_segment = self.next_segment.next();
+        self.pipeline.push_back(SegmentWrite {
+            segment,
+            lane,
+            state: WriteState::Writing,
+        });
     }
 
-    fn on_commit_result(&mut self, result: IoResult, now: Duration) -> Result<(), Error> {
-        match (std::mem::replace(&mut self.commit, Commit::Idle), result) {
-            (Commit::Writing(segment), Ok(_)) => self.committed(&segment, now),
-            (Commit::Writing(segment), Err(IoError::Conflict)) => {
-                let op = Op::GetSegmentHeader {
-                    segment: segment.header.segment,
-                };
-                self.commit_lane.start(op, &mut self.outbox);
-                self.commit = Commit::CheckingOwner(segment);
+    fn on_write_result(&mut self, index: usize, result: IoResult) -> Result<(), Error> {
+        let log_id = self.manifest.log_id;
+        let epoch = self.manifest.epoch;
+        let write = &mut self.pipeline[index];
+        let slot = write.segment.header.segment;
+        match (write.state, result) {
+            (WriteState::Writing, Ok(_)) => write.state = WriteState::Stored,
+            (WriteState::Writing, Err(IoError::Conflict)) => {
+                let op = Op::GetSegmentHeader { segment: slot };
+                write.lane.start(op, &mut self.outbox);
+                write.state = WriteState::CheckingOwner;
             }
-            (Commit::CheckingOwner(mut segment), Ok(response)) => {
-                let slot = segment.header.segment;
-                let found =
-                    SegmentHeader::decode_checked(&response.body, self.manifest.log_id, slot)?;
-                if found == segment.header {
-                    self.committed(&segment, now);
-                } else if found.is_fence() && found.epoch < self.manifest.epoch {
-                    // A claim that lost to ours still placed its fence here. It holds no
-                    // records, so the batch moves to the next slot.
-                    self.next_segment = slot.next();
-                    segment.header.segment = self.next_segment;
-                    self.write_segment(segment);
+            (WriteState::CheckingOwner, Ok(response)) => {
+                let found = SegmentHeader::decode_checked(&response.body, log_id, slot)?;
+                if found == write.segment.header {
+                    write.state = WriteState::Stored;
+                } else if found.is_fence() && found.epoch < epoch {
+                    write.state = WriteState::Lost;
                 } else {
                     return Err(Error::Fenced);
                 }
             }
-            (Commit::CheckingOwner(_), Err(IoError::NotFound)) => return Err(Error::Fenced),
+            (WriteState::CheckingOwner, Err(IoError::NotFound)) => return Err(Error::Fenced),
             (_, Err(error)) => return Err(unexpected(error)),
-            (Commit::Idle, Ok(_)) => unreachable!("an idle commit lane has no request"),
+            (WriteState::Stored | WriteState::Lost, Ok(_)) => {
+                unreachable!("a finished segment write has no request")
+            }
         }
         Ok(())
     }
 
-    fn committed(&mut self, segment: &Segment, now: Duration) {
-        self.durable_offset = segment.header.end_offset();
-        self.last_commit_at = now;
-        self.next_segment = segment.header.segment.next();
-        self.events.push_back(WriterEvent::Durable {
-            next_offset: self.durable_offset,
-        });
+    fn acknowledge_stored(&mut self, now: Duration) {
+        let mut acknowledged = false;
+        while let Some(write) = self.pipeline.front()
+            && write.state == WriteState::Stored
+        {
+            self.durable_offset = write.segment.header.end_offset();
+            self.last_commit = Some(write.segment.header.segment);
+            self.pipeline.pop_front();
+            acknowledged = true;
+        }
+        if acknowledged {
+            self.last_commit_at = now;
+            self.events.push_back(WriterEvent::Durable {
+                next_offset: self.durable_offset,
+            });
+        }
+    }
+
+    /// Once the front write lost its slot and every later write has finished, those writes are
+    /// void, and their batches are written again before anything else.
+    fn restart_after_lost_slot(&mut self) {
+        let front_lost = self
+            .pipeline
+            .front()
+            .is_some_and(|write| write.state == WriteState::Lost);
+        let all_finished = self.pipeline.iter().all(|write| write.state.is_finished());
+        if front_lost && all_finished {
+            for write in self.pipeline.drain(..).rev() {
+                self.rewrites.push_front(write.segment);
+            }
+        }
     }
 
     fn start_maintenance(&mut self, now: Duration) {
@@ -455,11 +545,11 @@ impl Writer {
 
     fn start_trim(&mut self, target: u64) {
         let manifest = &self.manifest;
-        if target < manifest.compacted_before {
+        if target <= manifest.compacted_before {
             let search = Search::chunks(manifest, target);
             self.continue_chunk_trim(target, search);
         } else {
-            let search = Search::segments(manifest, target);
+            let search = Search::segments(manifest, target - 1);
             self.continue_segment_trim(target, search);
         }
     }
@@ -486,7 +576,35 @@ impl Writer {
             self.maintenance = Maintenance::FindTrimSegment { target, search };
             return;
         }
-        let segment_floor = search.found().expect("search has finished").at;
+        let start = search.found().expect("search has finished").at;
+        let scan = HolderScan::new(target - 1, self.manifest.segment_floor, start);
+        self.read_for_holder(target, scan, start);
+    }
+
+    fn read_for_holder(&mut self, target: u64, scan: HolderScan, segment: SegmentId) {
+        let op = Op::GetSegmentHeader { segment };
+        self.maintenance_lane.start(op, &mut self.outbox);
+        self.maintenance = Maintenance::FindTrimHolder {
+            target,
+            scan,
+            reading: segment,
+        };
+    }
+
+    fn continue_holder_scan(&mut self, target: u64, mut scan: HolderScan) -> Result<(), Error> {
+        // The floor moves to the segment that holds the target, or right after the segment
+        // that ends at it, so that it holds or follows a segment that counts.
+        let segment_floor = match scan.next() {
+            Ok(Scan::Found(holder)) if holder.end_offset() == target => holder.segment.next(),
+            Ok(Scan::Found(holder)) => holder.segment,
+            Ok(Scan::Read(segment)) => {
+                self.read_for_holder(target, scan, segment);
+                return Ok(());
+            }
+            // Every slot before the writer's open writes holds a segment unless a newer writer
+            // collected it.
+            Err(_) => return Err(Error::Fenced),
+        };
         // An earlier attempt to write the next chunk may still land, and it starts at the floor
         // it was built from, so a new floor needs a new chunk number.
         let next_chunk = if segment_floor == self.manifest.segment_floor {
@@ -501,23 +619,29 @@ impl Writer {
             next_chunk,
             ..self.manifest.clone()
         });
+        Ok(())
     }
 
-    /// Starts reading the segments for the next chunk once enough of them follow the floor.
+    /// Starts reading the segments for the next chunk once enough of them follow the floor, up
+    /// to an acknowledged segment, which counts.
     fn start_compaction(&mut self) {
         let Some(compaction) = &self.config.compaction else {
             return;
         };
         let floor = self.manifest.segment_floor;
         let chunk_segments = compaction.chunk_segments.max(1);
-        if self.next_segment.0.saturating_sub(floor.0) < chunk_segments {
+        let Some(last_commit) = self.last_commit else {
+            return;
+        };
+        if (last_commit.0 + 1).saturating_sub(floor.0) < chunk_segments {
             return;
         }
         let builder = ChunkBuilder {
             cursor: floor,
-            end: SegmentId(floor.0 + chunk_segments),
+            min_end: SegmentId(floor.0 + chunk_segments),
             max_len: compaction.max_chunk_bytes.min(MAX_SEGMENT_LEN),
             len: CHUNK_HEADER_LEN,
+            run: Run::Floor,
             first_offset: None,
             next_offset: 0,
             records: Vec::new(),
@@ -609,7 +733,13 @@ impl Writer {
         }
     }
 
+    /// Older writers' segment writes are all fenced, so only this writer's pipeline depth
+    /// matters to the next claim.
     fn propose(&mut self, manifest: Manifest) {
+        let manifest = Manifest {
+            pipeline_depth: self.config.pipeline_depth(),
+            ..manifest
+        };
         let body = manifest.encode();
         let op = Op::PutManifest {
             body: body.clone(),
@@ -638,7 +768,9 @@ impl Writer {
 
     fn trim_in_progress(&self) -> bool {
         match &self.maintenance {
-            Maintenance::FindTrimChunk { .. } | Maintenance::FindTrimSegment { .. } => true,
+            Maintenance::FindTrimChunk { .. }
+            | Maintenance::FindTrimSegment { .. }
+            | Maintenance::FindTrimHolder { .. } => true,
             Maintenance::UpdateManifest(proposal) | Maintenance::CheckManifestUpdate(proposal) => {
                 proposal.manifest.trim_before > self.manifest.trim_before
             }
@@ -667,18 +799,30 @@ impl Writer {
                 search.observe(segment, self.optional_header(result, segment)?);
                 self.continue_segment_trim(target, search);
             }
+            (
+                Maintenance::FindTrimHolder {
+                    target,
+                    mut scan,
+                    reading,
+                },
+                result,
+            ) => {
+                scan.observe(reading, self.optional_header(result, reading)?);
+                return self.continue_holder_scan(target, scan);
+            }
             (Maintenance::ReadForChunk(mut builder), Ok(response)) => {
                 let segment = Segment::decode(response.body)?;
                 segment.header.check_identity(log_id, builder.cursor)?;
-                if !builder.fits(&segment) {
+                let counts = builder.run.counts(&segment.header);
+                if counts && !builder.fits(&segment) {
                     self.write_chunk(builder);
                     return Ok(());
                 }
-                builder.add(segment, self.manifest.segments_from())?;
-                if builder.cursor < builder.end {
-                    self.read_for_chunk(builder);
-                } else {
+                builder.add(segment, counts, self.manifest.segments_from())?;
+                if counts && builder.cursor >= builder.min_end {
                     self.write_chunk(builder);
+                } else {
+                    self.read_for_chunk(builder);
                 }
             }
             (Maintenance::ReadForChunk(_), Err(IoError::NotFound)) => return Err(Error::Fenced),
@@ -805,7 +949,8 @@ impl Writer {
         self.stopped = Some(error.clone());
         self.events.push_back(WriterEvent::Stopped(error));
         self.outbox.clear();
-        self.commit_lane.abandon();
+        self.pipeline.clear();
+        self.rewrites.clear();
         self.maintenance_lane.abandon();
         self.batch = Batch::default();
     }

@@ -365,6 +365,7 @@ fn put_stray_fence(store: &mut SimStore, segment: u64, first_offset: u64) {
             writer_id: WriterId(77),
             first_offset,
             record_count: 0,
+            depends_on: 0,
         },
         records: Vec::new(),
     };
@@ -870,4 +871,131 @@ fn reader_seeks_again_when_a_trim_collects_the_chunk_it_probes() {
 
     let (read, _) = read_all(&mut store, &mut reader);
     assert_eq!(read, records(&["r0", "r1", "r2"])[1..]);
+}
+
+fn pipelined(pipeline_depth: u32) -> WriterConfig {
+    WriterConfig {
+        pipeline_depth,
+        compaction: None,
+        ..config()
+    }
+}
+
+/// Appends each record as its own segment write and returns the writes, which stay in flight.
+fn append_in_flight(writer: &mut Writer, names: &[&'static str]) -> Vec<Request> {
+    names
+        .iter()
+        .map(|name| {
+            writer
+                .append(Bytes::from_static(name.as_bytes()), NOW)
+                .unwrap();
+            writer.poll_request().expect("a segment write")
+        })
+        .collect()
+}
+
+fn segment_at(store: &mut SimStore, segment: u64) -> Segment {
+    let op = Op::GetSegment {
+        segment: SegmentId(segment),
+    };
+    Segment::decode(store.apply(&op).unwrap().body).unwrap()
+}
+
+fn read_from(store: &mut SimStore, offset: u64) -> Vec<(u64, Bytes)> {
+    let mut reader = Reader::new(offset, ReaderConfig::default());
+    read_all(store, &mut reader).0
+}
+
+#[test]
+fn writes_behind_a_lost_slot_are_written_again_and_only_the_rewrites_count() {
+    let mut store = SimStore::default();
+    claim(&mut store, 1);
+    let mut writer = claim_with(&mut store, 2, pipelined(3));
+    let writes = append_in_flight(&mut writer, &["r0", "r1", "r2"]);
+    let slots: Vec<u64> = writes
+        .iter()
+        .map(|w| match w.op {
+            Op::PutSegment { segment, .. } => segment.0,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(slots, [3, 4, 5]);
+    put_stray_fence(&mut store, 4, 0);
+
+    for write in writes {
+        execute(&mut writer, &mut store, write);
+    }
+    settle(&mut writer, &mut store);
+
+    assert_eq!(writer.durable_offset(), 3);
+    let stale = segment_at(&mut store, 5);
+    assert_eq!((stale.header.first_offset, stale.header.depends_on), (2, 2));
+    let rewrites = [6, 7].map(|slot| {
+        let header = segment_at(&mut store, slot).header;
+        (header.first_offset, header.depends_on)
+    });
+    assert_eq!(rewrites, [(1, 0), (2, 1)]);
+    assert_eq!(read_from(&mut store, 0), records(&["r0", "r1", "r2"]));
+    assert_eq!(read_from(&mut store, 2), records(&["r0", "r1", "r2"])[2..]);
+}
+
+#[test]
+fn claim_fences_every_slot_an_earlier_pipelined_writer_may_still_write() {
+    let mut store = SimStore::default();
+    let mut old = claim_with(&mut store, 1, pipelined(3));
+    append(&mut old, &mut store, "r0");
+    let mut writes = append_in_flight(&mut old, &["r1", "r2", "r3"]);
+    let late = writes.remove(0);
+    for write in writes {
+        store.apply(&write.op).unwrap();
+    }
+
+    let mut new = claim_with(&mut store, 2, pipelined(1));
+    assert!(segment_at(&mut store, 3).header.is_fence());
+    execute(&mut old, &mut store, late);
+    settle(&mut old, &mut store);
+    assert_eq!(
+        events(&mut old).last(),
+        Some(&WriterEvent::Stopped(Error::Fenced))
+    );
+
+    append(&mut new, &mut store, "n1");
+    assert_eq!(segment_at(&mut store, 6).header.first_offset, 1);
+    assert_eq!(read_from(&mut store, 0), records(&["r0", "n1"]));
+    assert_eq!(read_from(&mut store, 1), records(&["r0", "n1"])[1..]);
+}
+
+#[test]
+fn reader_waits_for_the_slot_a_pipelined_segment_depends_on() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, pipelined(2));
+    append(&mut writer, &mut store, "r0");
+    let mut writes = append_in_flight(&mut writer, &["r1", "r2"]);
+    let late = writes.remove(0);
+    store.apply(&writes[0].op).unwrap();
+
+    let mut reader = Reader::new(2, ReaderConfig::default());
+    assert_eq!(read_all(&mut store, &mut reader).0, []);
+    store.apply(&late.op).unwrap();
+    reader.handle_timeout(Duration::MAX);
+    assert_eq!(
+        read_all(&mut store, &mut reader).0,
+        records(&["r0", "r1", "r2"])[2..]
+    );
+}
+
+#[test]
+fn trimmed_floor_inside_a_pipelined_run_keeps_the_rest_readable() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, pipelined(3));
+    let writes = append_in_flight(&mut writer, &["r0", "r1", "r2"]);
+    for write in writes {
+        execute(&mut writer, &mut store, write);
+    }
+    settle(&mut writer, &mut store);
+
+    trim(&mut writer, &mut store, 2);
+    assert_eq!(manifest(&mut store).segment_floor, SegmentId(4));
+    assert_eq!(segment_at(&mut store, 4).header.depends_on, 2);
+    assert_eq!(read_from(&mut store, 2), records(&["r0", "r1", "r2"])[2..]);
 }

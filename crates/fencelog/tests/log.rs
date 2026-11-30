@@ -67,6 +67,49 @@ async fn concurrent_appends_get_consecutive_offsets() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pipelined_writer_hands_over_to_the_next_writer() {
+    for store in stores() {
+        let options = Options {
+            writer: WriterConfig {
+                pipeline_depth: 4,
+                ..fast_options().writer
+            },
+            ..fast_options()
+        };
+        let log = Log::new(store, unique_path("pipelined"), options);
+        let old = Arc::new(log.writer().await.unwrap());
+
+        let mut appends = Vec::new();
+        for i in 0..60 {
+            let writer = Arc::clone(&old);
+            appends.push(tokio::spawn(async move {
+                let data = format!("old {i}");
+                (writer.append(data.clone()).await, data)
+            }));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let new = log.writer().await.unwrap();
+        let mut expected = BTreeMap::new();
+        for append in appends {
+            if let (Ok(offset), data) = append.await.unwrap() {
+                expected.insert(offset, data);
+            }
+        }
+        let end = new.append("new").await.unwrap();
+        expected.insert(end, "new".to_owned());
+
+        let mut reader = log.read_from(0);
+        for offset in 0..=end {
+            let (read, data) = next_data(&mut reader).await;
+            assert_eq!(read, offset);
+            if let Some(acknowledged) = expected.get(&offset) {
+                assert_eq!(&data, acknowledged);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_writer_fences_the_old_one_and_continues_the_log() {
     for store in stores() {
         let log = Log::new(store, unique_path("fencing"), fast_options());

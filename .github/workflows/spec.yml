@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        config: [writers, readers, claims, compaction, compactedReads, seeks, compactedSeeks]
+        config: [writers, readers, claims, compaction, compactedReads, seeks, compactedSeeks, pipelines, pipelinedReads, pipelinedCompaction]
     steps:
       - uses: actions/checkout@v7
       - uses: taiki-e/install-action@v2

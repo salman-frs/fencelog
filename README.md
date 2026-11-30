@@ -22,6 +22,8 @@ let mut records = log.read_from(offset); // follows the tail
 let record = records.next().await.unwrap()?;
 ```
 
+A writer commits one segment at a time by default. Set `WriterConfig::pipeline_depth` to keep several segment writes in flight, which raises throughput and cuts latency when batches fill up, at the cost of more segments under steady load and about one more GET per seek.
+
 The store can be any [`object_store`](https://docs.rs/object_store) implementation that supports conditional writes (`If-None-Match` and `If-Match`) and strong read-after-write consistency. CI runs the [conformance suite](CONTRIBUTING.md#conformance) on SeaweedFS (S3 API) and Azurite (Azure Blob API).
 
 ## Crates

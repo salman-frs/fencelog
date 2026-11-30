@@ -40,6 +40,9 @@ struct Args {
     linger_ms: u64,
     #[arg(long, default_value_t = WriterConfig::default().max_batch_bytes)]
     max_batch_bytes: usize,
+    /// Segment writes in flight at once.
+    #[arg(long, default_value_t = WriterConfig::default().pipeline_depth)]
+    pipeline_depth: u32,
     /// Segments per chunk. 0 turns compaction off.
     #[arg(long, default_value_t = CompactionConfig::default().chunk_segments)]
     chunk_segments: u64,
@@ -87,6 +90,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         writer: WriterConfig {
             linger: Duration::from_millis(args.linger_ms),
             max_batch_bytes: args.max_batch_bytes,
+            pipeline_depth: args.pipeline_depth,
             compaction,
             ..WriterConfig::default()
         },
@@ -97,12 +101,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let duration = Duration::from_secs(args.seconds.get());
 
     println!(
-        "Store `{}` with {} ms added latency, {} byte records, batches of up to {} bytes, {} ms linger, {} segments per chunk, {} s per level.\n",
+        "Store `{}` with {} ms added latency, {} byte records, batches of up to {} bytes, {} ms linger, pipeline depth {}, {} segments per chunk, {} s per level.\n",
         args.store,
         args.added_latency_ms,
         args.record_bytes,
         args.max_batch_bytes,
         args.linger_ms,
+        args.pipeline_depth,
         args.chunk_segments,
         args.seconds
     );

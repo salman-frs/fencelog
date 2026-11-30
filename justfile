@@ -24,10 +24,12 @@ sim seeds="100000" first="0":
 
 quint_version := "0.35.0"
 quint := "npx --yes @informalsystems/quint@" + quint_version
-spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks"
+spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks pipelines pipelinedReads pipelinedCompaction"
+# Simulated only, since it has far more appends than the configurations TLC checks.
+spec_sim_configs := spec_configs + " wideWindow"
 
 # Simulates random traces of each configuration in spec/protocol.qnt.
-spec-sim samples="1000" configs=spec_configs:
+spec-sim samples="1000" configs=spec_sim_configs:
     #!/usr/bin/env bash
     set -euo pipefail
     for config in {{configs}}; do

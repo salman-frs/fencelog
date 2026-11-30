@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
-use fencelog_core::format::{Chunk, Segment, SegmentHeader};
+use fencelog_core::format::{Chunk, ChunkHeader, Segment, SegmentHeader};
 use fencelog_core::{ChunkId, Manifest, SegmentId};
 
 use crate::store::SimStore;
@@ -11,6 +11,7 @@ pub(crate) struct FinalLog {
     pub(crate) trim_before: u64,
     /// Every live record by offset.
     pub(crate) records: BTreeMap<u64, Bytes>,
+    pub(crate) stale_segments: u64,
 }
 
 /// Reads the store directly and checks the protocol invariants on what it holds.
@@ -23,6 +24,7 @@ pub(crate) fn check_final_log(store: &SimStore, history: &History) -> Result<Fin
         manifest: &manifest,
         records: BTreeMap::new(),
         payloads: BTreeSet::new(),
+        stale_segments: 0,
     };
     log.read_chunks(store)?;
     log.read_segments(store)?;
@@ -41,7 +43,42 @@ pub(crate) fn check_final_log(store: &SimStore, history: &History) -> Result<Fin
     Ok(FinalLog {
         trim_before: manifest.trim_before,
         records: log.records,
+        stale_segments: log.stale_segments,
     })
+}
+
+/// Whether a data segment counts, by the rule in spec/format.md rather than the core's
+/// implementation: each of the `depends_on` slots before it holds a data segment of the same
+/// writer, or lies below the floor.
+fn counts(
+    headers: &BTreeMap<SegmentId, SegmentHeader>,
+    floor: SegmentId,
+    header: &SegmentHeader,
+) -> bool {
+    let depends_from = header.segment.0 - u64::from(header.depends_on);
+    !header.is_fence()
+        && (depends_from.max(floor.0)..header.segment.0).all(|slot| {
+            headers
+                .get(&SegmentId(slot))
+                .is_some_and(|before| !before.is_fence() && before.writer_id == header.writer_id)
+        })
+}
+
+/// Counting segments that `chunk` replaces, as first created in each slot.
+pub(crate) fn counting_segments(
+    created: &BTreeMap<SegmentId, Bytes>,
+    chunk: &ChunkHeader,
+) -> Result<u64, String> {
+    let mut headers = BTreeMap::new();
+    for (&slot, body) in created.range(chunk.first_segment..chunk.end_segment) {
+        let header = SegmentHeader::decode(body).map_err(|e| e.to_string())?;
+        headers.insert(slot, header);
+    }
+    let counting = headers
+        .values()
+        .filter(|header| counts(&headers, chunk.first_segment, header))
+        .count();
+    Ok(counting as u64)
 }
 
 /// Only objects that were deleted at least once and then created again by a late write may
@@ -72,6 +109,7 @@ struct LiveLog<'a> {
     manifest: &'a Manifest,
     records: BTreeMap<u64, Bytes>,
     payloads: BTreeSet<Bytes>,
+    stale_segments: u64,
 }
 
 impl LiveLog<'_> {
@@ -126,17 +164,26 @@ impl LiveLog<'_> {
         Ok(())
     }
 
-    /// Segments from the floor exist without gaps and continue the chunks.
+    /// Segments from the floor exist without gaps, and those that count continue the chunks.
+    /// A data segment that does not count starts past the end of the counting segments before
+    /// it, so that searches by offset never pass the segment that holds their offset.
     fn read_segments(&mut self, store: &SimStore) -> Result<(), String> {
         let manifest = self.manifest;
-        let live: Vec<SegmentId> = store
-            .segment_ids()
-            .filter(|&s| s >= manifest.segment_floor)
-            .collect();
+        let floor = manifest.segment_floor;
+        let live: Vec<SegmentId> = store.segment_ids().filter(|&s| s >= floor).collect();
         for (index, segment) in live.iter().enumerate() {
-            if segment.0 != manifest.segment_floor.0 + index as u64 {
+            if segment.0 != floor.0 + index as u64 {
                 return Err(format!("segment {segment} exists after a missing segment"));
             }
+        }
+        let mut headers = BTreeMap::new();
+        for &segment in &live {
+            let body = store.segment(segment).unwrap();
+            let header = SegmentHeader::decode(body).map_err(|e| e.to_string())?;
+            if header.log_id != manifest.log_id || header.segment != segment {
+                return Err(format!("segment {segment} has a foreign header"));
+            }
+            headers.insert(segment, header);
         }
         let has_live_chunks = manifest.compacted_before > manifest.trim_before;
         let mut next_offset = has_live_chunks.then_some(manifest.compacted_before);
@@ -144,11 +191,18 @@ impl LiveLog<'_> {
         for segment in live {
             let body = store.segment(segment).unwrap().clone();
             let Segment { header, records } = Segment::decode(body).map_err(|e| e.to_string())?;
-            if header.log_id != manifest.log_id || header.segment != segment {
-                return Err(format!("segment {segment} has a foreign header"));
-            }
             if header.is_fence() {
                 highest_epoch = highest_epoch.max(header.epoch);
+                continue;
+            }
+            if !counts(&headers, floor, &header) {
+                self.stale_segments += 1;
+                if next_offset.is_some_and(|end| header.first_offset <= end) {
+                    return Err(format!(
+                        "stale segment {segment} starts at {}, within the log",
+                        header.first_offset
+                    ));
+                }
                 continue;
             }
             match next_offset {
