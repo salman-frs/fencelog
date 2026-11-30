@@ -42,7 +42,8 @@ spec-check configs=spec_configs:
     #!/usr/bin/env bash
     set -euo pipefail
     for config in {{configs}}; do
-        {{quint}} verify --backend=tlc --main="$config" spec/protocol.qnt
+        # Quint exits with 0 without checking anything if it fails to hand the model to TLC.
+        {{quint}} verify --backend=tlc --main="$config" spec/protocol.qnt | tee /dev/stderr | grep '\[ok\] No violation found' > /dev/null
     done
 
 s3_emulator := "FENCELOG_STORE_URL=s3://fencelog AWS_ENDPOINT=http://127.0.0.1:8333 AWS_ALLOW_HTTP=true AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1"
