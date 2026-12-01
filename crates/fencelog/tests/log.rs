@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog::{CompactionConfig, Error, Log, MAX_RECORD_LEN, Options, Reader, WriterConfig};
+use fencelog::{
+    CompactionConfig, Error, Log, MAX_RECORD_LEN, Options, Reader, Swept, WriterConfig,
+};
+use fencelog_core::{Manifest, SegmentId};
 use futures::StreamExt;
 use futures::future::join_all;
-use object_store::ObjectStore;
 use object_store::path::Path;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode};
 use tokio::time::timeout;
 
 use common::{stores, unique_path};
@@ -226,6 +229,60 @@ async fn trimmed_records_are_rejected_and_their_segments_deleted() {
             assert!(tokio::time::Instant::now() < deadline, "left {segments:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sweep_deletes_a_segment_that_a_late_write_created_again() {
+    for store in stores() {
+        let path = unique_path("sweep");
+        let log = Log::new(store.clone(), path.clone(), fast_options());
+        let writer = log.writer().await.unwrap();
+        writer.append("record 0").await.unwrap();
+        writer.append("record 1").await.unwrap();
+        let first_data = Path::from(format!("{path}/{}", SegmentId(2).key()));
+        let late_write = store.get(&first_data).await.unwrap().bytes().await.unwrap();
+
+        writer.trim_before(1).await.unwrap();
+        wait_for_collection(&*store, &path, SegmentId(3)).await;
+        store
+            .put_opts(&first_data, late_write.into(), PutMode::Create.into())
+            .await
+            .unwrap();
+
+        let swept = log.sweep().await.unwrap();
+        assert_eq!(
+            swept,
+            Swept {
+                segments: 1,
+                chunks: 0
+            }
+        );
+        assert_eq!(
+            list_segments(&*store, &path).await,
+            ["00000000000000000001", "00000000000000000003"],
+            "the fence and the live segment stay"
+        );
+        assert_eq!(
+            next_data(&mut log.read_from(1)).await,
+            (1, "record 1".into())
+        );
+    }
+}
+
+async fn wait_for_collection(store: &dyn ObjectStore, path: &Path, segments: SegmentId) {
+    let manifest = path.clone().join("manifest");
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let body = store.get(&manifest).await.unwrap().bytes().await.unwrap();
+        if Manifest::decode(&body).unwrap().segments_collected_before == segments {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "segments were not collected"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

@@ -5,7 +5,9 @@
 // point.
 // A process may pause at any point or stop for good, which also covers crashes, and nothing
 // depends on time. Compaction may replace any run of segments that starts at the segment floor
-// and ends at or right after a segment that counts, which covers every chunk size.
+// and ends at or right after a segment that counts, which covers every chunk size. A sweep lists
+// each orphan at any point and deletes it at any later point, which covers every order of pages
+// and deletes.
 module fencelog {
   // How many records each writer session appends.
   const APPENDS: str -> int
@@ -17,6 +19,8 @@ module fencelog {
   const LATE_WRITES: Set[str]
   // Whether writers compact segments into chunks.
   const COMPACTION: bool
+  // Whether sweeps delete orphans.
+  const SWEEPS: bool
   // Whether reader and trim searches may probe any slot they have left, instead of only galloping
   // and bisecting. Each probe then branches, so only small configurations can afford it.
   const ANY_PROBE_ORDER: bool
@@ -109,6 +113,10 @@ module fencelog {
     | DeleteSegment(int)
     | PutChunk(Chunk)
     | DeleteChunk(int)
+    // A sweep's deletes, apart from writers' deletes of the same objects, which may also be in
+    // flight.
+    | SweepSegment(int)
+    | SweepChunk(int)
 
   type Outcome = Ok | Conflict | NotFound
 
@@ -124,6 +132,8 @@ module fencelog {
     | PutChunk(_) => "chunk"
     | DeleteSegment(_) => "delete"
     | DeleteChunk(_) => "delete"
+    | SweepSegment(_) => "sweep"
+    | SweepChunk(_) => "sweep"
   }
 
   pure def send(store: Store, writes: Set[Write]): Store =
@@ -143,18 +153,24 @@ module fencelog {
         (store, Conflict)
       else
         ({ ...store, segments: store.segments.put(segment.slot, segment) }, Ok)
-    | DeleteSegment(slot) =>
-      val kept = store.segments.keys().exclude(Set(slot))
-      ({ ...store, segments: kept.mapBy(s => store.segments.get(s)) }, Ok)
+    | DeleteSegment(slot) => (withoutSegment(store, slot), Ok)
+    | SweepSegment(slot) => (withoutSegment(store, slot), Ok)
     | PutChunk(chunk) =>
       if (store.chunks.keys().contains(chunk.num))
         (store, Conflict)
       else
         ({ ...store, chunks: store.chunks.put(chunk.num, chunk) }, Ok)
-    | DeleteChunk(num) =>
-      val kept = store.chunks.keys().exclude(Set(num))
-      ({ ...store, chunks: kept.mapBy(c => store.chunks.get(c)) }, Ok)
+    | DeleteChunk(num) => (withoutChunk(store, num), Ok)
+    | SweepChunk(num) => (withoutChunk(store, num), Ok)
   }
+
+  pure def withoutSegment(store: Store, slot: int): Store =
+    val kept = store.segments.keys().exclude(Set(slot))
+    { ...store, segments: kept.mapBy(s => store.segments.get(s)) }
+
+  pure def withoutChunk(store: Store, num: int): Store =
+    val kept = store.chunks.keys().exclude(Set(num))
+    { ...store, chunks: kept.mapBy(c => store.chunks.get(c)) }
 
   pure def segmentAt(store: Store, slot: int): MaybeSegment =
     if (store.segments.keys().contains(slot)) Present(store.segments.get(slot)) else Absent
@@ -1226,6 +1242,31 @@ module fencelog {
     },
   }
 
+  // Orphans are the data segments and chunks below the collected bounds. A sweep lists them,
+  // reading the manifest first, and deletes each without checking it again.
+  val sweepDeletes: Set[Write] = Set(
+    store.segments.keys()
+      .filter(s => s < manifest.segmentsCollectedBefore and not(isFence(store.segments.get(s))))
+      .map(s => SweepSegment(s)),
+    store.chunks.keys().filter(c => c < manifest.chunksCollectedBefore).map(c => SweepChunk(c)),
+  ).flatten().exclude(store.inflight)
+
+  action sweepListsOrphan: bool = all {
+    SWEEPS,
+    sweepDeletes != Set(),
+    nondet delete = sweepDeletes.oneOf()
+    all {
+      store' = { ...store, inflight: store.inflight.union(Set(delete)) },
+      sessions' = sessions,
+      readers' = readers,
+      acked' = acked,
+      claims' = claims,
+      trimmedTo' = trimmedTo,
+      highWater' = highWater,
+      floorMark' = floorMark,
+    },
+  }
+
   action readerStep(r: str): bool = all {
     nondet slot = readerProbes(readers.get(r)).oneOf()
     val reader = advanceReader(store, readers.get(r), slot)
@@ -1257,6 +1298,7 @@ module fencelog {
     nondet w = WRITERS.oneOf()
     sessionStep(w),
     lateWriteLands,
+    sweepListsOrphan,
     nondet r = READERS.oneOf()
     readerStep(r),
   }
@@ -1462,6 +1504,19 @@ module fencelog {
   })
 
   observation claimFencesAWindow = claims.exists(c => c.window > 1)
+
+  pure def sweeps(store: Store, slot: int): bool = store.inflight.contains(SweepSegment(slot))
+
+  observation sweepDeletesOrphanSegment = store.segments.keys().exists(s =>
+    sweeps(store, s) and not(isFence(store.segments.get(s)))
+  )
+
+  observation sweepDeletesOrphanChunk = store.chunks.keys().exists(c => store.inflight.contains(SweepChunk(c)))
+
+  // A sweep listed a data segment, which was deleted, and a failed claim's fence took the slot.
+  observation sweepDeletesLateFence = store.segments.keys().exists(s =>
+    sweeps(store, s) and isFence(store.segments.get(s))
+  )
 }
 
 module writers {
@@ -1472,6 +1527,7 @@ module writers {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "segment", "chunk", "delete"),
     COMPACTION = false,
+    SWEEPS = true,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1484,6 +1540,7 @@ module readers {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1496,6 +1553,7 @@ module claims {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1508,6 +1566,7 @@ module compaction {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set("manifest", "chunk"),
     COMPACTION = true,
+    SWEEPS = true,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1520,6 +1579,7 @@ module compactedReads {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = true,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1532,6 +1592,7 @@ module seeks {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    SWEEPS = false,
     ANY_PROBE_ORDER = true,
   ).*
 }
@@ -1544,6 +1605,7 @@ module compactedSeeks {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = true,
+    SWEEPS = false,
     ANY_PROBE_ORDER = true,
   ).*
 }
@@ -1556,6 +1618,7 @@ module pipelinedReads {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1568,6 +1631,7 @@ module pipelinedCompaction {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = true,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }
@@ -1580,6 +1644,7 @@ module wideWindow {
     MAX_FENCE_ATTEMPTS = 2,
     LATE_WRITES = Set(),
     COMPACTION = false,
+    SWEEPS = false,
     ANY_PROBE_ORDER = false,
   ).*
 }

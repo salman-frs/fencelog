@@ -8,6 +8,10 @@ use crate::Error;
 
 pub const FORMAT_VERSION: u16 = 3;
 pub const MANIFEST_KEY: &str = "manifest";
+/// Directory of the segments, relative to the log's root.
+pub const SEGMENTS_DIR: &str = "segments";
+/// Directory of the chunks, relative to the log's root.
+pub const CHUNKS_DIR: &str = "chunks";
 pub const MANIFEST_LEN: usize = 110;
 pub const SEGMENT_HEADER_LEN: usize = 74;
 pub const CHUNK_HEADER_LEN: usize = 62;
@@ -41,7 +45,12 @@ impl SegmentId {
 
     /// Object name relative to the log's root.
     pub fn key(self) -> String {
-        format!("segments/{:020}", self.0)
+        format!("{SEGMENTS_DIR}/{:020}", self.0)
+    }
+
+    /// The segment named by `key`, or `None` if `key` names no segment.
+    pub fn from_key(key: &str) -> Option<SegmentId> {
+        numbered_key(key, SEGMENTS_DIR).map(SegmentId)
     }
 }
 
@@ -65,7 +74,12 @@ impl ChunkId {
 
     /// Object name relative to the log's root.
     pub fn key(self) -> String {
-        format!("chunks/{:020}", self.0)
+        format!("{CHUNKS_DIR}/{:020}", self.0)
+    }
+
+    /// The chunk named by `key`, or `None` if `key` names no chunk.
+    pub fn from_key(key: &str) -> Option<ChunkId> {
+        numbered_key(key, CHUNKS_DIR).map(ChunkId)
     }
 }
 
@@ -73,6 +87,12 @@ impl fmt::Display for ChunkId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
+}
+
+fn numbered_key(key: &str, dir: &str) -> Option<u64> {
+    let number = key.strip_prefix(dir)?.strip_prefix('/')?;
+    let padded = number.len() == 20 && number.bytes().all(|byte| byte.is_ascii_digit());
+    if padded { number.parse().ok() } else { None }
 }
 
 /// Random identity of a log, fixed when its manifest is first written.
@@ -97,13 +117,15 @@ pub struct Manifest {
     /// Readers never read segments below this one, whose records are trimmed or compacted. It
     /// only changes together with `next_chunk`.
     pub segment_floor: SegmentId,
-    /// Every data segment below this one has been deleted. Fence segments are kept.
+    /// Every data segment below this one was deleted. Fence segments are kept. A late write may
+    /// create a data segment here again, which only a [`crate::Sweep`] deletes.
     pub segments_collected_before: SegmentId,
     /// First live chunk. Every chunk below it ends at or before `trim_before`.
     pub chunk_floor: ChunkId,
     /// Chunk that compaction writes next.
     pub next_chunk: ChunkId,
-    /// Every chunk below this one has been deleted.
+    /// Every chunk below this one was deleted. A late write may create one here again, which
+    /// only a [`crate::Sweep`] deletes.
     pub chunks_collected_before: ChunkId,
     /// At least the pipeline depth of every writer that may still have segment writes in
     /// flight, and at least 1.
@@ -734,5 +756,30 @@ mod tests {
         assert_eq!(SegmentId(1).key(), "segments/00000000000000000001");
         assert!(SegmentId(9).key() < SegmentId(10).key());
         assert_eq!(SegmentId(u64::MAX).key().len(), "segments/".len() + 20);
+    }
+
+    #[test]
+    fn object_keys_parse_back() {
+        for number in [1, 10, u64::MAX] {
+            assert_eq!(
+                SegmentId::from_key(&SegmentId(number).key()),
+                Some(SegmentId(number))
+            );
+            assert_eq!(
+                ChunkId::from_key(&ChunkId(number).key()),
+                Some(ChunkId(number))
+            );
+        }
+        for foreign in [
+            "segments/1",
+            "segments/0000000000000000000a",
+            "segments/99999999999999999999",
+            "segments/00000000000000000001.tmp",
+            "chunks/00000000000000000001",
+            "manifest",
+        ] {
+            assert_eq!(SegmentId::from_key(foreign), None, "{foreign}");
+        }
+        assert_eq!(ChunkId::from_key(&SegmentId(1).key()), None);
     }
 }

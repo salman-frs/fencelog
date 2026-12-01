@@ -35,8 +35,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use fencelog_core::format::MAX_RECORD_LEN;
-use fencelog_core::{Claim, LogId, WriterId};
-pub use fencelog_core::{CompactionConfig, Error, ReaderConfig, Record, RetryPolicy, WriterConfig};
+use fencelog_core::{Claim, LogId, Sweep, WriterId};
+pub use fencelog_core::{
+    CompactionConfig, Error, ReaderConfig, Record, RetryPolicy, Swept, WriterConfig,
+};
 use object_store::ObjectStore;
 use object_store::path::Path;
 
@@ -110,6 +112,30 @@ impl Log {
     /// does not exist yet waits for its first writer.
     pub fn read_from(&self, offset: u64) -> Reader {
         Reader::new(self.store.clone(), offset, self.options.reader.clone())
+    }
+
+    /// Deletes orphans: segments and chunks that a write created again after the writer had
+    /// deleted them. Orphans are not part of the log, so they only take up storage, and late
+    /// writes are rare enough that an occasional sweep keeps them in check.
+    ///
+    /// A sweep lists objects, which writers and readers never do, so it needs permission to
+    /// list. It needs no claim and may run in any process, alongside the writer and readers.
+    pub async fn sweep(&self) -> Result<Swept> {
+        let clock = Clock::start();
+        let mut sweep = Sweep::new(self.options.writer.retry.clone());
+        loop {
+            if let Some(outcome) = sweep.poll_outcome() {
+                return outcome;
+            }
+            if let Some(request) = sweep.poll_request() {
+                let result = self.store.execute(request.op).await;
+                sweep.handle_io(request.id, result, clock.now());
+                continue;
+            }
+            let deadline = sweep.poll_timeout().map(|d| clock.instant(d));
+            sleep_until(deadline).await;
+            sweep.handle_timeout(clock.now());
+        }
     }
 }
 

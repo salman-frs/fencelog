@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog_core::format::{CHUNK_HEADER_LEN, MANIFEST_KEY, SEGMENT_HEADER_LEN};
-use fencelog_core::{IoError, IoResult, Op, Response, Version};
+use fencelog_core::format::{
+    CHUNK_HEADER_LEN, CHUNKS_DIR, MANIFEST_KEY, SEGMENT_HEADER_LEN, SEGMENTS_DIR,
+};
+use fencelog_core::{IoError, IoResult, Listed, Op, Response, Version};
 use object_store::path::Path;
 use object_store::{
     GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
@@ -66,7 +68,32 @@ impl Store {
             Op::GetChunk { chunk } => self.get(&chunk.key(), None).await,
             Op::PutChunk { chunk, body } => self.put(&chunk.key(), body, PutMode::Create).await,
             Op::DeleteChunk { chunk } => self.delete(&chunk.key()).await,
+            Op::ListSegments => self.list(SEGMENTS_DIR).await,
+            Op::ListChunks => self.list(CHUNKS_DIR).await,
         }
+    }
+
+    async fn list(&self, dir: &str) -> IoResult {
+        let objects = self
+            .inner
+            .list_with_delimiter(Some(&self.path(dir)))
+            .await
+            .map_err(io_error)?
+            .objects;
+        let listed = objects
+            .into_iter()
+            .filter_map(|object| {
+                let name = object.location.filename()?;
+                Some(Listed {
+                    key: format!("{dir}/{name}"),
+                    len: object.size,
+                })
+            })
+            .collect();
+        Ok(Response {
+            listed,
+            ..Response::default()
+        })
     }
 
     async fn delete(&self, key: &str) -> IoResult {
@@ -91,7 +118,11 @@ impl Store {
             version: result.meta.version.clone(),
         };
         let body = result.bytes().await.map_err(io_error)?;
-        Ok(Response { body, version })
+        Ok(Response {
+            body,
+            version,
+            ..Response::default()
+        })
     }
 
     async fn put(&self, key: &str, body: Bytes, mode: PutMode) -> IoResult {
@@ -105,11 +136,11 @@ impl Store {
             .await
             .map_err(io_error)?;
         Ok(Response {
-            body: Bytes::new(),
             version: Version {
                 e_tag: result.e_tag,
                 version: result.version,
             },
+            ..Response::default()
         })
     }
 

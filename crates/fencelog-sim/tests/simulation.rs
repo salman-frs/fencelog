@@ -45,7 +45,7 @@ fn random_runs_keep_every_invariant() {
     let delivered = total(|r| r.delivered);
     let chunks = total(|r| r.chunks_written);
     println!(
-        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {chunks} chunks, {} chunks deleted, {} chunk conflicts, {} conflicts, {} timeouts, {} outages, {} failed trims, {} stale segments",
+        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {chunks} chunks, {} chunks deleted, {} chunk conflicts, {} conflicts, {} timeouts, {} outages, {} failed trims, {} stale segments, {} sweeps, {} orphans swept",
         reports.len(),
         total(|r| r.claims),
         total(|r| r.contended),
@@ -57,6 +57,8 @@ fn random_runs_keep_every_invariant() {
         total(|r| r.outages),
         total(|r| r.trims_failed),
         total(|r| r.stale_segments),
+        total(|r| r.sweeps),
+        total(|r| r.orphans_swept),
     );
     if count >= 32 {
         assert!(
@@ -69,8 +71,16 @@ fn random_runs_keep_every_invariant() {
                 && total(|r| r.chunk_conflicts) > 0
                 && total(|r| r.timeouts) > 0
                 && total(|r| r.contended) > 0
-                && total(|r| r.stale_segments) > 0,
+                && total(|r| r.stale_segments) > 0
+                && total(|r| r.sweeps) > 0,
             "runs exercised too little"
+        );
+    }
+    // An orphan needs a late write that lands after its slot was deleted, which few seeds produce.
+    if count >= 1000 {
+        assert!(
+            total(|r| r.orphans_swept) > 0,
+            "no run left an orphan to sweep"
         );
     }
 }

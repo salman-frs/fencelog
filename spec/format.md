@@ -13,7 +13,7 @@ A log lives under a root path:
 {root}/chunks/00000000000000000001
 ```
 
-Segments hold records as they are committed. Chunks hold the records of runs of segments that compaction replaced. Segment and chunk numbers start at 1 and are written as 20 zero-padded digits. The protocol uses GET (with byte ranges), PUT with `If-None-Match: *`, PUT with `If-Match`, and DELETE. It never lists objects.
+Segments hold records as they are committed. Chunks hold the records of runs of segments that compaction replaced. Segment and chunk numbers start at 1 and are written as 20 zero-padded digits. Writers and readers use GET (with byte ranges), PUT with `If-None-Match: *`, PUT with `If-Match`, and DELETE. They never list objects. Only a [sweep](#sweeping-orphans) does.
 
 Integers are little-endian. Checksums are CRC-32C.
 
@@ -31,10 +31,10 @@ The first claim creates the manifest with `If-None-Match: *`. Claims, trims, com
 | 8 | trim_before | First live offset |
 | 8 | compacted_before | Live records below it are in chunks |
 | 8 | segment_floor | Readers never read segments below it, whose records are trimmed or compacted |
-| 8 | segments_collected_before | Every data segment below it is deleted |
+| 8 | segments_collected_before | Every data segment below it was deleted, and only [orphans](#sweeping-orphans) are there again |
 | 8 | chunk_floor | First live chunk. Every chunk below it ends at or before `trim_before` |
 | 8 | next_chunk | Chunk that compaction writes next |
-| 8 | chunks_collected_before | Every chunk below it is deleted |
+| 8 | chunks_collected_before | Every chunk below it was deleted, and only orphans are there again |
 | 4 | pipeline_depth | At least the pipeline depth of every writer that may still have segment writes in flight |
 | 4 | crc | Over all bytes before it |
 
@@ -164,13 +164,26 @@ Deleting a segment makes its slot writable again, and a paused writer may write 
 - A writer only writes slots after its last acknowledged commit and within its pipeline depth of it. The claim that replaced it fenced every one of those slots that was still empty. Fences are never deleted, so a late write gets `412` and the writer learns it is fenced.
 - A claim can pause between its manifest write and its fence while a newer writer trims and deletes. Its tail search may then take a deleted slot for free and fence it. Step 6 of the claim catches this, because the epoch has moved on.
 
-A deleted slot can therefore only be written again by a failed claim's fence or by a delayed retry of the segment's original bytes. The writer never deletes a slot it still writes, since the segment floor never passes its first write in flight. Such a copy stays below `segment_floor`, where only readers that were already past the floor look, and is never deleted, so it remains as an orphan object. A fence holds no records, so such a reader only sees a gap after it and checks the manifest.
+A deleted slot can therefore only be written again by a failed claim's fence or by a delayed retry of the segment's original bytes. The writer never deletes a slot it still writes, since the segment floor never passes its first write in flight. Such a copy stays below `segment_floor`, where only readers that were already past the floor look, until a [sweep](#sweeping-orphans) deletes it. A fence holds no records, so such a reader only sees a gap after it and checks the manifest.
 
-Compacted segments are deleted like trimmed ones, so the same holds for them. A deleted chunk can be created again by a delayed retry or by a writer that was fenced while compacting. Its number is below `chunk_floor`, where readers never look, so it also remains as an orphan.
+Compacted segments are deleted like trimmed ones, so the same holds for them. A deleted chunk can be created again by a delayed retry or by a writer that was fenced while compacting. Its number is below `chunk_floor`, where readers never look, until a sweep deletes it.
 
 A failed claim's fence can still enter the live log: if the log was trimmed to its end and another failed claim refilled a deleted slot, the next one can fence the trim segment with a copied offset. The fence holds no records and its offset is never read, so the log is unchanged.
 
 Safety does not depend on timing. The grace period only gives slow readers time to finish trimmed segments.
+
+## Sweeping orphans
+
+An orphan is a data segment below `segments_collected_before` or a chunk below `chunks_collected_before`. A late write created it again after the writer deleted it, as described above. It is not part of the log, and it takes up storage until a sweep deletes it.
+
+1. Read the manifest.
+2. List the segments. Each one below `segments_collected_before` that is longer than a segment header is an orphan. A fence is exactly as long as a header, and a data segment is longer.
+3. List the chunks. Each one below `chunks_collected_before` is an orphan.
+4. Delete the orphans.
+
+A sweep needs no claim, so it may run in any process at any time, alongside writers, readers and other sweeps. The collected bounds only grow, so its orphans stay below the bounds of every later manifest. Below them, a slot holds nothing, a fence that was never deleted, or what [safety of deletion](#safety-of-deletion) lets into a deleted slot: the segment's original bytes or a failed claim's fence. A fence that was never deleted stands in a slot that never held a data segment, so a sweep never lists a data segment there and keeps the fence. The sweep does not read a slot again before deleting it, so its delete may remove a failed claim's fence that took the slot after another delete. Deleting the original bytes or such a fence leaves the slot as its first deletion did, so the argument above still holds.
+
+Fences are never deleted, so each sweep lists them all.
 
 ## Invariants
 

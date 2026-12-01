@@ -10,6 +10,7 @@
 //! - [`Writer`] appends records, trims the log, compacts segments into chunks and deletes what
 //!   is trimmed or compacted.
 //! - [`Reader`] reads records from an offset and follows the tail.
+//! - [`Sweep`] deletes orphans, which late writes created again after their deletion.
 
 mod claim;
 mod config;
@@ -19,12 +20,14 @@ pub mod format;
 mod io;
 mod reader;
 mod search;
+mod sweep;
 mod writer;
 
 pub use claim::Claim;
 pub use config::{CompactionConfig, ReaderConfig, RetryPolicy, WriterConfig};
 pub use error::Error;
 pub use format::{ChunkHeader, ChunkId, LogId, Manifest, SegmentHeader, SegmentId, WriterId};
-pub use io::{IoError, IoId, IoResult, Op, Request, Response, Version};
+pub use io::{IoError, IoId, IoResult, Listed, Op, Request, Response, Version};
 pub use reader::{Reader, Record};
+pub use sweep::{Sweep, Swept};
 pub use writer::{Writer, WriterEvent};
