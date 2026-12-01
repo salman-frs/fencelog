@@ -24,7 +24,7 @@ sim seeds="100000" first="0":
 
 quint_version := "0.35.0"
 quint := "npx --yes @informalsystems/quint@" + quint_version
-spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks pipelines pipelinedReads pipelinedCompaction"
+spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks pipelinedReads pipelinedCompaction"
 # Simulated only, since it has far more appends than the configurations TLC checks.
 spec_sim_configs := spec_configs + " wideWindow"
 

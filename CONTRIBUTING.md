@@ -41,16 +41,17 @@ brew install just cargo-nextest cargo-deny
 | `compactedReads` | 2 | 1 | 1 | None | Yes | Gallop and bisect |
 | `seeks` | 1, 1 | 1, 1 | 1 | None | No | Any order |
 | `compactedSeeks` | 2 | 1 | 1 | None | Yes | Any order |
-| `pipelines` | 2, 1 | 2, 1 | 0 | Segment writes | No | Gallop and bisect |
 | `pipelinedReads` | 2, 1 | 2, 1 | 1 | None | No | Gallop and bisect |
-| `pipelinedCompaction` | 2, 1 | 2, 1 | 0 | None | Yes | Gallop and bisect |
+| `pipelinedCompaction` | 2, 0 | 2, 1 | 0 | None | Yes | Gallop and bisect |
 | `wideWindow` | 3, 2 | 3, 1 | 0 | None | No | Gallop and bisect |
 
 In `wideWindow`, a claim that fenced only its first slot would let a stale segment follow the new writer's segments, which `just spec-sim` finds. `just spec-check` leaves it out, since it has far more appends than the other configurations.
 
+A late segment write lands only in an empty slot, as the write of a paused writer would, unless its slot was collected, which `writers` covers. So the pipelined configurations leave late writes out. In `pipelinedCompaction`, the second writer appends nothing. Its fence can still take a slot inside the first writer's pipeline, which then writes the void batches again after a stale segment that compaction has to pass.
+
 Reader and trim searches in `seeks` and `compactedSeeks` may probe any slot they have left, which covers every estimate of a guided search. Each probe then branches into one state per slot, so the larger configurations only gallop and bisect.
 
-On 6 cores, TLC checks `compactedReads` in under a minute, `compactedSeeks` in 3 minutes and `readers` in 26. `seeks` takes more than 30 minutes, and `claims` took 2 hours and 10 minutes before searches stopped at the object holding the offset.
+On the 4-core CI runners, TLC checks `claims` in about 50 minutes and every other configuration in 30 minutes or less.
 
 ## Conformance
 

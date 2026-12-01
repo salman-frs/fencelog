@@ -341,13 +341,10 @@ module fencelog {
 
   type ScheduledCollection = NoCollection | Due(Collection)
 
-  // The records of the counting segments from the segment floor up to `cursor`. The chunk ends
-  // at the first counting segment from `minEnd - 1` on: before it if `beforeCounting`, else
-  // after it. `first` is NO_OFFSET until a counting segment was read.
+  // The records of the counting segments from the segment floor up to `cursor`. `first` is
+  // NO_OFFSET until a counting segment was read.
   type ChunkBuilder = {
     cursor: int,
-    minEnd: int,
-    beforeCounting: bool,
     prior: Run,
     first: int,
     next: int,
@@ -809,11 +806,9 @@ module fencelog {
         nextChunk: nextChunk,
       }))
 
-  pure def startCompaction(writer: Writer, minEnd: int, beforeCounting: bool): Writer =
+  pure def startCompaction(writer: Writer): Writer =
     val builder = {
       cursor: writer.manifest.segmentFloor,
-      minEnd: minEnd,
-      beforeCounting: beforeCounting,
       prior: Floor,
       first: NO_OFFSET,
       next: 0,
@@ -898,37 +893,37 @@ module fencelog {
       continueSegmentTrim(after, target, segmentSearch(m, target - 1))
 
   // Takes the segment at the builder's cursor if it counts, which must then continue the counting
-  // segments before it.
-  pure def readForChunk(store: Store, writer: Writer, builder: ChunkBuilder): Transition =
+  // segments before it. The chunk may end right before or right after any counting segment up to
+  // the last acknowledged one.
+  pure def readForChunk(store: Store, writer: Writer, builder: ChunkBuilder): Set[Transition] =
     match segmentAt(store, builder.cursor) {
       | Present(segment) =>
-        val counting = counts(builder.prior, segment)
-        val atEnd = counting and builder.cursor + 1 >= builder.minEnd
-        val continues =
-          if (builder.first == NO_OFFSET) segment.first <= segmentsFrom(writer.manifest)
-          else segment.first == builder.next
         val passed = { ...builder, cursor: builder.cursor + 1, prior: runAfter(builder.prior, Present(segment)) }
-        val taken =
-          if (counting)
-            {
-              ...passed,
-              first: if (builder.first == NO_OFFSET) segment.first else builder.first,
-              next: end(segment),
-              records: builder.records.union(records(segment)),
-            }
-          else passed
-        if (atEnd and builder.beforeCounting and builder.records != Set())
-          active(store, writeChunk(writer, builder))
-        else if (counting and not(continues))
-          moveTo(store, Stopped)
-        else if (atEnd)
-          active(store, writeChunk(writer, taken))
+        if (not(counts(builder.prior, segment)))
+          Set(active(store, { ...writer, maintenance: ReadForChunk(passed) }))
         else
-          active(store, { ...writer, maintenance: ReadForChunk(taken) })
-      | Absent => moveTo(store, Stopped)
+          val continues =
+            if (builder.first == NO_OFFSET) segment.first <= segmentsFrom(writer.manifest)
+            else segment.first == builder.next
+          val taken = {
+            ...passed,
+            first: if (builder.first == NO_OFFSET) segment.first else builder.first,
+            next: end(segment),
+            records: builder.records.union(records(segment)),
+          }
+          val endBefore = when(builder.records != Set(), active(store, writeChunk(writer, builder)))
+          if (not(continues))
+            endBefore.union(Set(moveTo(store, Stopped)))
+          else
+            Set(
+              endBefore,
+              Set(active(store, writeChunk(writer, taken))),
+              when(builder.cursor < writer.lastCommit, active(store, { ...writer, maintenance: ReadForChunk(taken) })),
+            ).flatten()
+      | Absent => Set(moveTo(store, Stopped))
     }
 
-  // `slot` is the object that a trim search probes.
+  // `slot` is the object that a trim search probes. Compaction reads in readForChunk instead.
   pure def advanceMaintenance(store: Store, w: str, writer: Writer, slot: int): Transition = match writer.maintenance {
     | FindTrim(t) =>
       if (t.inChunks) match chunkAt(store, slot) {
@@ -939,7 +934,6 @@ module fencelog {
       else
         active(store, continueSegmentTrim(writer, t.target, observe(t.search, slot, segmentAt(store, slot))))
     | FindTrimHolder(t) => continueHolderScan(store, writer, t)
-    | ReadForChunk(builder) => readForChunk(store, writer, builder)
     | WriteChunk(c) =>
       if (not(c.checking))
         val result = apply(store, PutChunk(c.chunk))
@@ -987,7 +981,7 @@ module fencelog {
     | CollectChunk(d) =>
       val result = apply(store, DeleteChunk(d.cursor))
       active(result._1, deleteChunk(writer, d.upTo, d.cursor + 1))
-    | Rest => active(store, writer)
+    | _ => active(store, writer)
   }
 
   // ---- Reader, as in reader.rs
@@ -1137,15 +1131,7 @@ module fencelog {
     val trimTargets = (writer.manifest.trimBefore + 1).to(writer.durable)
     val idle = writer.maintenance == Rest
     // Compaction reads up to an acknowledged segment, which counts.
-    val canCompact = COMPACTION and idle and writer.trimRequested == NO_OFFSET and writer.lastCommit > 0
-    val chunkStart = writer.manifest.segmentFloor + 1
-    val compactions =
-      if (canCompact)
-        chunkStart.to(writer.lastCommit + 1).map(minEnd => startCompaction(writer, minEnd, false)).union(
-          chunkStart.to(writer.lastCommit).map(minEnd => startCompaction(writer, minEnd, true))
-        )
-      else
-        Set()
+    val canCompact = COMPACTION and idle and writer.trimRequested == NO_OFFSET and writer.lastCommit >= writer.manifest.segmentFloor
     Set(
       if (writer.appended < APPENDS.get(w)) Set({ ...writer, appended: writer.appended + 1 }) else Set(),
       if (canWrite(w, writer) and (writer.rewrites.length() > 0 or writer.appended > writer.batched))
@@ -1163,7 +1149,7 @@ module fencelog {
             Set()
         | NoCollection => Set()
       },
-      compactions,
+      if (canCompact) Set(startCompaction(writer)) else Set(),
       // The maintenance lane gives up once its retries fail, and fails the trim in progress.
       if (not(idle))
         Set({ ...writer, maintenance: Rest, trimRequested: if (trimming(writer)) NO_OFFSET else writer.trimRequested })
@@ -1185,13 +1171,14 @@ module fencelog {
 
   pure def storeSteps(store: Store, w: str, writer: Writer): Set[Transition] = Set(
     openWrites(writer).map(index => advanceWrite(store, writer, index)),
-    if (writer.maintenance == Rest) Set()
-    else maintenanceProbes(writer).map(slot => advanceMaintenance(store, w, writer, slot)),
+    maintenanceSteps(store, w, writer),
   ).flatten()
 
-  pure def maintenanceProbes(writer: Writer): Set[int] = match writer.maintenance {
-    | FindTrim(t) => probes(t.search)
-    | _ => Set(0)
+  pure def maintenanceSteps(store: Store, w: str, writer: Writer): Set[Transition] = match writer.maintenance {
+    | Rest => Set()
+    | FindTrim(t) => probes(t.search).map(slot => advanceMaintenance(store, w, writer, slot))
+    | ReadForChunk(builder) => readForChunk(store, writer, builder)
+    | _ => Set(advanceMaintenance(store, w, writer, 0))
   }
 
   // A timed-out write is sent again, and the timed-out copy may still land later.
@@ -1460,6 +1447,15 @@ module fencelog {
     READERS.exists(r => liveCounting.exists(d => d.slot > s.slot and readers.get(r).position >= end(d)))
   )
 
+  observation chunkSkipsStaleSegment = store.chunks.keys().exists(c =>
+    val chunk = store.chunks.get(c)
+    store.segments.keys().exists(s =>
+      val segment = store.segments.get(s)
+      s >= chunk.firstSegment and s < chunk.endSegment and not(isFence(segment)) and
+        not(countsInStore(store, chunk.firstSegment, segment))
+    )
+  )
+
   observation writerRewritesVoidWrites = WRITERS.exists(w => match sessions.get(w) {
     | Active(writer) => writer.rewrites.length() > 0
     | _ => false
@@ -1552,18 +1548,6 @@ module compactedSeeks {
   ).*
 }
 
-module pipelines {
-  import fencelog(
-    APPENDS = Map("a" -> 2, "b" -> 1),
-    DEPTH = Map("a" -> 2, "b" -> 1),
-    READERS = Set(),
-    MAX_FENCE_ATTEMPTS = 2,
-    LATE_WRITES = Set("segment"),
-    COMPACTION = false,
-    ANY_PROBE_ORDER = false,
-  ).*
-}
-
 module pipelinedReads {
   import fencelog(
     APPENDS = Map("a" -> 2, "b" -> 1),
@@ -1578,7 +1562,7 @@ module pipelinedReads {
 
 module pipelinedCompaction {
   import fencelog(
-    APPENDS = Map("a" -> 2, "b" -> 1),
+    APPENDS = Map("a" -> 2, "b" -> 0),
     DEPTH = Map("a" -> 2, "b" -> 1),
     READERS = Set(),
     MAX_FENCE_ATTEMPTS = 2,
