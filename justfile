@@ -24,10 +24,12 @@ sim seeds="100000" first="0":
 
 quint_version := "0.35.0"
 quint := "npx --yes @informalsystems/quint@" + quint_version
-spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks"
+spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks pipelinedReads pipelinedCompaction"
+# Simulated only, since it has far more appends than the configurations TLC checks.
+spec_sim_configs := spec_configs + " wideWindow"
 
 # Simulates random traces of each configuration in spec/protocol.qnt.
-spec-sim samples="1000" configs=spec_configs:
+spec-sim samples="1000" configs=spec_sim_configs:
     #!/usr/bin/env bash
     set -euo pipefail
     for config in {{configs}}; do
@@ -40,7 +42,8 @@ spec-check configs=spec_configs:
     #!/usr/bin/env bash
     set -euo pipefail
     for config in {{configs}}; do
-        {{quint}} verify --backend=tlc --main="$config" spec/protocol.qnt
+        # Quint exits with 0 without checking anything if it fails to hand the model to TLC.
+        {{quint}} verify --backend=tlc --main="$config" spec/protocol.qnt | tee /dev/stderr | grep '\[ok\] No violation found' > /dev/null
     done
 
 s3_emulator := "FENCELOG_STORE_URL=s3://fencelog AWS_ENDPOINT=http://127.0.0.1:8333 AWS_ALLOW_HTTP=true AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1"

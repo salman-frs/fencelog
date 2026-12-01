@@ -139,9 +139,6 @@ struct Bounds {
 #[derive(Debug)]
 pub(crate) struct Found<H: Probed> {
     pub(crate) at: H::Id,
-    /// Header of the object just before `at`, if the search probed it. A tail search always
-    /// does unless `at` is the floor. For an offset search it holds records.
-    pub(crate) previous: Option<H>,
     /// For an offset search, the offset of the first record from `at` on, if known.
     pub(crate) first_offset: Option<u64>,
 }
@@ -247,10 +244,6 @@ where
             return None;
         }
         let at = self.above?;
-        let previous = self
-            .below
-            .clone()
-            .filter(|below| below.id().number() + 1 == at);
         let first_offset = if self.holds_offset() {
             self.above_offset
         } else {
@@ -258,7 +251,6 @@ where
         };
         Some(Found {
             at: H::Id::numbered(at),
-            previous,
             first_offset,
         })
     }
@@ -423,6 +415,7 @@ mod tests {
                     writer_id: WriterId(1),
                     first_offset,
                     record_count,
+                    depends_on: 0,
                 }
             })
             .collect()
@@ -464,10 +457,6 @@ mod tests {
         assert!(found.at >= floor && found.at <= first_after);
         assert!(slots(floor, found.at).all(|h| h.is_fence() || h.end_offset() <= offset));
         assert!(slots(found.at, first_after).all(SegmentHeader::is_fence));
-        if let Some(previous) = &found.previous {
-            assert_eq!(previous.segment.next(), found.at);
-            assert!(!previous.is_fence());
-        }
         let data_from_at = slots(found.at, SegmentId(u64::MAX)).find(|h| !h.is_fence());
         let data_before_at = slots(floor, found.at).rfind(|h| !h.is_fence());
         let expected_first = match (data_from_at, data_before_at) {
@@ -521,6 +510,44 @@ mod tests {
         }
     }
 
+    /// Data segments that do not count start past the end of the log before them, as the writes
+    /// that follow a lost slot do. Searches may stop early at them but never pass the segment
+    /// that holds the offset.
+    #[test]
+    fn segments_that_do_not_count_never_lead_a_search_past_the_offset() {
+        let mut rng = Lcg(0x2545_f491);
+        for len in 0..14 {
+            for _ in 0..40 {
+                let mut log = log_with_counts(&vec![0; len], &mut rng);
+                let mut counts = vec![false; len];
+                let mut end = 0;
+                for (header, counted) in log.iter_mut().zip(&mut counts) {
+                    header.record_count = rng.below(3);
+                    match rng.below(4) {
+                        _ if header.record_count == 0 => header.first_offset = end,
+                        0 => header.first_offset = end + 1 + u64::from(rng.below(3)),
+                        _ => {
+                            header.first_offset = end;
+                            end = header.end_offset();
+                            *counted = true;
+                        }
+                    }
+                }
+                for offset in 0..=end + 1 {
+                    let holder = (0..len)
+                        .find(|&i| counts[i] && log[i].end_offset() > offset)
+                        .unwrap_or(len);
+                    for search in searches(1, offset, &mut rng, &log) {
+                        let (found, _) = run(&log, search);
+                        let at = found.at.0 as usize - 1;
+                        assert!(at <= holder, "passed the holder of {offset} in {log:?}");
+                        assert!((0..at).all(|i| !counts[i] || log[i].end_offset() <= offset));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn bounded_offset_search_stays_below_its_ceiling() {
         let mut rng = Lcg(0x5bd1_e995);
@@ -554,9 +581,6 @@ mod tests {
             for floor in 1..=len as u64 + 1 {
                 let (found, _) = run(&log, Search::tail(SegmentId(floor)));
                 assert_eq!(found.at, SegmentId(len as u64 + 1));
-                let previous = found.previous.map(|h| h.segment);
-                let expected = (len as u64 >= floor).then_some(SegmentId(len as u64));
-                assert_eq!(previous, expected);
             }
         }
     }

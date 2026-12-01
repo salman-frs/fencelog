@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+use crate::counting::{Gap, Headers, Run};
 use crate::format::{
     Chunk, ChunkHeader, ChunkId, LogId, Manifest, Segment, SegmentHeader, SegmentId,
 };
@@ -23,6 +24,10 @@ pub struct Record {
 /// Records below the manifest's `compacted_before` are read from chunks, and the rest from
 /// segments. After the last chunk the manifest listed, the reader reads it again, since
 /// compaction may have replaced the segments that follow with more chunks.
+///
+/// Segments are read in slot order, and only those that count deliver records. Whether the
+/// first segment after a seek counts may depend on the slots before it, whose headers the
+/// reader reads first.
 ///
 /// The next request is only issued once every delivered record has been taken with
 /// [`Reader::poll_record`], so a slow consumer slows down reading.
@@ -51,16 +56,29 @@ enum State {
         expected_first: Option<u64>,
     },
     Seek(Search<SegmentHeader>),
-    Read {
-        segment: SegmentId,
+    Read(Position),
+    /// Reads the headers of the slots that `segment` depends on.
+    Verify {
+        segment: Segment,
         expected_first: Option<u64>,
+        headers: Headers,
+        reading: SegmentId,
     },
     WaitForSegment {
-        segment: SegmentId,
-        expected_first: Option<u64>,
+        position: Position,
         until: Duration,
     },
     Stopped,
+}
+
+/// The next segment to read.
+#[derive(Clone, Copy)]
+struct Position {
+    segment: SegmentId,
+    /// First offset of the next segment that counts, if known.
+    expected_first: Option<u64>,
+    /// The run before `segment`, if known.
+    run: Option<Run>,
 }
 
 enum Purpose {
@@ -75,12 +93,11 @@ enum Purpose {
     RecheckChunk {
         chunk: ChunkId,
     },
-    /// The reader is waiting at `segment`, or found that `segment` does not continue the
-    /// previous one. Either can mean that a trim or compaction deleted segments under it, and a
-    /// stale fence may since have taken the place of a deleted segment.
+    /// The reader is waiting at a segment, or found that it does not continue the previous
+    /// one. Either can mean that a trim or compaction deleted segments under it, and a stale
+    /// fence may since have taken the place of a deleted segment.
     Recheck {
-        segment: SegmentId,
-        expected_first: Option<u64>,
+        position: Position,
         discontinuous: bool,
     },
 }
@@ -133,26 +150,18 @@ impl Reader {
             State::WaitForManifest { until } if until <= now => {
                 self.state = State::ReadManifest(Purpose::Open);
             }
-            State::WaitForSegment {
-                segment,
-                expected_first,
-                until,
-            } if until <= now => {
+            State::WaitForSegment { position, until } if until <= now => {
                 self.state = if now
                     >= self
                         .manifest_read_at
                         .saturating_add(self.config.manifest_refresh)
                 {
                     State::ReadManifest(Purpose::Recheck {
-                        segment,
-                        expected_first,
+                        position,
                         discontinuous: false,
                     })
                 } else {
-                    State::Read {
-                        segment,
-                        expected_first,
-                    }
+                    State::Read(position)
                 };
             }
             _ => {}
@@ -182,7 +191,10 @@ impl Reader {
             State::Seek(search) => Some(Op::GetSegmentHeader {
                 segment: search.probe().expect("search is running"),
             }),
-            State::Read { segment, .. } => Some(Op::GetSegment { segment: *segment }),
+            State::Read(position) => Some(Op::GetSegment {
+                segment: position.segment,
+            }),
+            State::Verify { reading, .. } => Some(Op::GetSegmentHeader { segment: *reading }),
             State::WaitForManifest { .. } | State::WaitForSegment { .. } | State::Stopped => None,
         }
     }
@@ -250,32 +262,43 @@ impl Reader {
                 };
                 search.observe(segment, header);
                 self.state = match search.found() {
-                    Some(found) => State::Read {
+                    // Headers of segments that do not count may mislead a search about the
+                    // offsets after them, but never past the segment that holds its offset.
+                    Some(found) => State::Read(Position {
                         segment: found.at,
-                        expected_first: found.first_offset,
-                    },
+                        expected_first: None,
+                        run: (found.at == self.segment_floor()).then_some(Run::Floor),
+                    }),
                     None => State::Seek(search),
                 };
             }
-            (
-                State::Read {
-                    segment,
-                    expected_first,
-                },
-                Ok(response),
-            ) => self.deliver(segment, expected_first, response.body)?,
-            (
-                State::Read {
-                    segment,
-                    expected_first,
-                },
-                Err(IoError::NotFound),
-            ) => {
+            (State::Read(position), Ok(response)) => self.deliver(position, response.body)?,
+            (State::Read(position), Err(IoError::NotFound)) => {
                 self.state = State::WaitForSegment {
-                    segment,
-                    expected_first,
+                    position,
                     until: now.saturating_add(self.next_poll_delay()),
                 };
+            }
+            (
+                State::Verify {
+                    segment,
+                    expected_first,
+                    mut headers,
+                    reading,
+                },
+                result,
+            ) => {
+                let header = match result {
+                    Ok(response) => Some(SegmentHeader::decode_checked(
+                        &response.body,
+                        self.log_id(),
+                        reading,
+                    )?),
+                    Err(IoError::NotFound) => None,
+                    Err(error) => return Err(unexpected(error)),
+                };
+                headers.insert(reading, header);
+                self.verify(segment, expected_first, headers)?;
             }
             (_, Err(error)) => return Err(unexpected(error)),
             (_, Ok(_)) => unreachable!("only reading states send requests"),
@@ -305,27 +328,20 @@ impl Reader {
             Purpose::RecheckChunk { chunk } => Err(Error::Corrupt(format!(
                 "chunk {chunk} is missing or does not continue the chunk before it"
             ))),
-            Purpose::Recheck { segment, .. }
-                if segment <= manifest.segment_floor
+            Purpose::Recheck { position, .. }
+                if position.segment <= manifest.segment_floor
                     || self.position < manifest.compacted_before =>
             {
                 Ok(self.seek(manifest))
             }
             Purpose::Recheck {
                 discontinuous: true,
-                segment,
-                ..
+                position,
             } => Err(Error::Corrupt(format!(
-                "segment {segment} does not continue the segment before it"
+                "segment {} does not continue the segment before it",
+                position.segment
             ))),
-            Purpose::Recheck {
-                segment,
-                expected_first,
-                ..
-            } => Ok(State::Read {
-                segment,
-                expected_first,
-            }),
+            Purpose::Recheck { position, .. } => Ok(State::Read(position)),
         }
     }
 
@@ -371,37 +387,88 @@ impl Reader {
         Ok(())
     }
 
-    fn deliver(
-        &mut self,
-        segment: SegmentId,
-        expected_first: Option<u64>,
-        body: Bytes,
-    ) -> Result<(), Error> {
-        let Segment { header, records } = Segment::decode(body)?;
-        header.check_identity(self.log_id(), segment)?;
+    fn deliver(&mut self, position: Position, body: Bytes) -> Result<(), Error> {
+        let segment = Segment::decode(body)?;
+        segment
+            .header
+            .check_identity(self.log_id(), position.segment)?;
         self.poll_delay = self.config.min_poll_delay;
-        if header.is_fence() {
-            // A fence's offset may come from an outdated view of the log, so it is not checked.
-            self.state = State::Read {
-                segment: segment.next(),
-                expected_first,
-            };
+        match position.run {
+            Some(run) => self.classify(segment, position.expected_first, run),
+            // Whether a fence or a segment that depends on no slot counts does not depend on
+            // the run before it, and no later segment that counts depends on that run either.
+            None if segment.header.depends_on == 0 => {
+                self.classify(segment, position.expected_first, Run::Cut)
+            }
+            None => self.verify(segment, position.expected_first, Headers::default()),
+        }
+    }
+
+    /// Reads the slots that `segment` depends on until it is known whether it counts. If one is
+    /// empty, the reader waits there instead.
+    fn verify(
+        &mut self,
+        segment: Segment,
+        expected_first: Option<u64>,
+        headers: Headers,
+    ) -> Result<(), Error> {
+        match headers.run_before(&segment.header, self.segment_floor()) {
+            Ok(run) => self.classify(segment, expected_first, run),
+            Err(Gap::Unread(reading)) => {
+                self.state = State::Verify {
+                    segment,
+                    expected_first,
+                    headers,
+                    reading,
+                };
+                Ok(())
+            }
+            Err(Gap::Missing(empty)) => {
+                self.state = State::Read(Position {
+                    segment: empty,
+                    expected_first,
+                    run: None,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    fn classify(
+        &mut self,
+        segment: Segment,
+        expected_first: Option<u64>,
+        run: Run,
+    ) -> Result<(), Error> {
+        let Segment { header, records } = segment;
+        let next = Position {
+            segment: header.segment.next(),
+            expected_first,
+            run: Some(run.after(Some(&header))),
+        };
+        // A fence's offset may come from an outdated view of the log, and a segment that does
+        // not count holds records that a later segment holds again, if any.
+        if !run.counts(&header) {
+            self.state = State::Read(next);
             return Ok(());
         }
         let leaves_gap = header.first_offset > self.position;
         if leaves_gap || expected_first.is_some_and(|expected| expected != header.first_offset) {
             self.state = State::ReadManifest(Purpose::Recheck {
-                segment,
-                expected_first,
+                position: Position {
+                    segment: header.segment,
+                    expected_first,
+                    run: Some(run),
+                },
                 discontinuous: true,
             });
             return Ok(());
         }
         self.take(header.first_offset, records);
-        self.state = State::Read {
-            segment: segment.next(),
+        self.state = State::Read(Position {
             expected_first: Some(header.end_offset()),
-        };
+            ..next
+        });
         Ok(())
     }
 
@@ -425,6 +492,10 @@ impl Reader {
 
     fn log_id(&self) -> LogId {
         self.read_manifest().log_id
+    }
+
+    fn segment_floor(&self) -> SegmentId {
+        self.read_manifest().segment_floor
     }
 
     fn next_chunk(&self) -> ChunkId {

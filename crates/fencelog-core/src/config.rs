@@ -39,6 +39,11 @@ pub struct WriterConfig {
     /// the previous commit. Appenders that append again right after a commit then share one
     /// batch instead of splitting into batches that take turns.
     pub linger: Duration,
+    /// Segment writes that may be in flight at once. With more than one, a batch is written
+    /// without waiting for the previous one to be stored, which cuts latency and raises
+    /// throughput at the cost of more, smaller segments. A claim writes one fence for each
+    /// segment write the previous writer may still have in flight. Zero counts as one.
+    pub pipeline_depth: u32,
     /// How long trimmed segments stay readable before they are deleted.
     pub deletion_grace: Duration,
     /// A claim fails with [`Error::Contended`](crate::Error::Contended) once this many of its
@@ -72,11 +77,18 @@ impl Default for CompactionConfig {
     }
 }
 
+impl WriterConfig {
+    pub(crate) fn pipeline_depth(&self) -> u32 {
+        self.pipeline_depth.max(1)
+    }
+}
+
 impl Default for WriterConfig {
     fn default() -> Self {
         WriterConfig {
             max_batch_bytes: 8 << 20,
             linger: Duration::from_millis(5),
+            pipeline_depth: 1,
             deletion_grace: Duration::from_secs(5 * 60),
             max_fence_attempts: 10,
             compaction: Some(CompactionConfig::default()),

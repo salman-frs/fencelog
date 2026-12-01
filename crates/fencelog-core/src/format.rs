@@ -6,10 +6,10 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::Error;
 
-pub const FORMAT_VERSION: u16 = 2;
+pub const FORMAT_VERSION: u16 = 3;
 pub const MANIFEST_KEY: &str = "manifest";
-pub const MANIFEST_LEN: usize = 106;
-pub const SEGMENT_HEADER_LEN: usize = 70;
+pub const MANIFEST_LEN: usize = 110;
+pub const SEGMENT_HEADER_LEN: usize = 74;
 pub const CHUNK_HEADER_LEN: usize = 62;
 /// Length and checksum in front of each record.
 pub const RECORD_PREFIX_LEN: usize = 8;
@@ -105,6 +105,9 @@ pub struct Manifest {
     pub next_chunk: ChunkId,
     /// Every chunk below this one has been deleted.
     pub chunks_collected_before: ChunkId,
+    /// At least the pipeline depth of every writer that may still have segment writes in
+    /// flight, and at least 1.
+    pub pipeline_depth: u32,
 }
 
 impl Manifest {
@@ -120,6 +123,7 @@ impl Manifest {
             chunk_floor: ChunkId::FIRST,
             next_chunk: ChunkId::FIRST,
             chunks_collected_before: ChunkId::FIRST,
+            pipeline_depth: 1,
         }
     }
 
@@ -142,6 +146,7 @@ impl Manifest {
         buf.put_u64_le(self.chunk_floor.0);
         buf.put_u64_le(self.next_chunk.0);
         buf.put_u64_le(self.chunks_collected_before.0);
+        buf.put_u32_le(self.pipeline_depth);
         buf.put_u32_le(crc32c::crc32c(&buf));
         buf.freeze()
     }
@@ -162,6 +167,7 @@ impl Manifest {
             chunk_floor: ChunkId(fields.get_u64_le()),
             next_chunk: ChunkId(fields.get_u64_le()),
             chunks_collected_before: ChunkId(fields.get_u64_le()),
+            pipeline_depth: fields.get_u32_le(),
         };
         let segments_in_order = SegmentId::FIRST <= manifest.segments_collected_before
             && manifest.segments_collected_before <= manifest.segment_floor
@@ -170,7 +176,7 @@ impl Manifest {
             && manifest.chunks_collected_before <= manifest.chunk_floor
             && manifest.chunk_floor <= manifest.next_chunk
             && manifest.next_chunk.0 < u64::MAX;
-        if !segments_in_order || !chunks_in_order {
+        if !segments_in_order || !chunks_in_order || manifest.pipeline_depth == 0 {
             return Err(corrupt("manifest bounds are out of order"));
         }
         let has_live_chunks = manifest.chunk_floor < manifest.next_chunk;
@@ -191,6 +197,9 @@ pub struct SegmentHeader {
     pub first_offset: u64,
     /// Zero for a fence segment, which a writer writes when it claims the log.
     pub record_count: u32,
+    /// Slots right before this one that its writer had written without seeing the outcome. The
+    /// segment counts only if they hold data segments of the same writer. Zero for a fence.
+    pub depends_on: u32,
 }
 
 impl SegmentHeader {
@@ -215,6 +224,7 @@ impl SegmentHeader {
             writer_id: WriterId(fields.get_u128_le()),
             first_offset: fields.get_u64_le(),
             record_count: fields.get_u32_le(),
+            depends_on: fields.get_u32_le(),
         };
         if header
             .first_offset
@@ -222,6 +232,11 @@ impl SegmentHeader {
             .is_none()
         {
             return Err(corrupt("segment header offsets overflow"));
+        }
+        let pipelined_fence = header.is_fence() && header.depends_on > 0;
+        let depends_before_first = u64::from(header.depends_on) >= header.segment.0;
+        if pipelined_fence || depends_before_first {
+            return Err(corrupt("segment header pipeline fields are inconsistent"));
         }
         Ok(header)
     }
@@ -260,6 +275,7 @@ impl SegmentHeader {
         buf.put_u128_le(self.writer_id.0);
         buf.put_u64_le(self.first_offset);
         buf.put_u32_le(self.record_count);
+        buf.put_u32_le(self.depends_on);
         buf.put_u32_le(crc32c::crc32c(&buf[start..]));
     }
 }
@@ -484,6 +500,7 @@ mod tests {
             writer_id: WriterId(9),
             first_offset: 100,
             record_count,
+            depends_on: 0,
         }
     }
 
@@ -556,6 +573,10 @@ mod tests {
             },
             Manifest {
                 chunk_floor: ChunkId(5),
+                ..valid.clone()
+            },
+            Manifest {
+                pipeline_depth: 0,
                 ..valid.clone()
             },
         ] {
@@ -660,6 +681,32 @@ mod tests {
             let mut body = BytesMut::new();
             header.encode_into(&mut body);
             assert!(Segment::decode(body.freeze()).is_err());
+        }
+    }
+
+    #[test]
+    fn inconsistent_pipeline_fields_are_rejected() {
+        let pipelined = SegmentHeader {
+            depends_on: 2,
+            ..header(1)
+        };
+        let mut body = BytesMut::new();
+        pipelined.encode_into(&mut body);
+        assert_eq!(SegmentHeader::decode(&body), Ok(pipelined.clone()));
+
+        for header in [
+            SegmentHeader {
+                depends_on: 1,
+                ..header(0)
+            },
+            SegmentHeader {
+                depends_on: 3,
+                ..pipelined
+            },
+        ] {
+            let mut body = BytesMut::new();
+            header.encode_into(&mut body);
+            assert!(SegmentHeader::decode(&body).is_err(), "{header:?}");
         }
     }
 

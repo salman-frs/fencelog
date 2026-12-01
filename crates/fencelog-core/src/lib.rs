@@ -13,6 +13,7 @@
 
 mod claim;
 mod config;
+mod counting;
 mod error;
 pub mod format;
 mod io;

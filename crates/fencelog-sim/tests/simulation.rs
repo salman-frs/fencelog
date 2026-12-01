@@ -45,7 +45,7 @@ fn random_runs_keep_every_invariant() {
     let delivered = total(|r| r.delivered);
     let chunks = total(|r| r.chunks_written);
     println!(
-        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {chunks} chunks, {} chunks deleted, {} chunk conflicts, {} conflicts, {} timeouts, {} outages, {} failed trims",
+        "{} seeds: {acked} acked, {delivered} delivered, {} claims, {fenced} fenced, {} contended, {} segments, {deleted} deleted, {chunks} chunks, {} chunks deleted, {} chunk conflicts, {} conflicts, {} timeouts, {} outages, {} failed trims, {} stale segments",
         reports.len(),
         total(|r| r.claims),
         total(|r| r.contended),
@@ -56,6 +56,7 @@ fn random_runs_keep_every_invariant() {
         total(|r| r.timeouts),
         total(|r| r.outages),
         total(|r| r.trims_failed),
+        total(|r| r.stale_segments),
     );
     if count >= 32 {
         assert!(
@@ -67,7 +68,8 @@ fn random_runs_keep_every_invariant() {
                 && total(|r| r.chunks_deleted) > 0
                 && total(|r| r.chunk_conflicts) > 0
                 && total(|r| r.timeouts) > 0
-                && total(|r| r.contended) > 0,
+                && total(|r| r.contended) > 0
+                && total(|r| r.stale_segments) > 0,
             "runs exercised too little"
         );
     }

@@ -35,6 +35,8 @@ pub struct Report {
     pub trims_failed: u64,
     pub trim_before: u64,
     pub log_end: u64,
+    /// Data segments in the final log that do not count.
+    pub stale_segments: u64,
 }
 
 /// Runs one simulation and returns the first violated invariant as an error.
