@@ -2,8 +2,8 @@
 //!
 //! A run drives writers and readers from `fencelog-core` against an in-memory store with random
 //! latency, lost requests, lost responses, requests that time out and may still take effect
-//! later, store outages, crashes and long pauses. Everything derives from one
-//! seed, so a failing seed replays exactly. Clients' observations are checked as they happen and
+//! later, store outages, crashes and long pauses, while sweeps delete orphans. Everything derives
+//! from one seed, so a failing seed replays exactly. Clients' observations are checked as they happen and
 //! the stored log is checked at the end.
 
 mod actor;
@@ -33,6 +33,10 @@ pub struct Report {
     pub outages: u64,
     pub contended: u64,
     pub trims_failed: u64,
+    /// Sweeps that finished.
+    pub sweeps: u64,
+    /// Data segments and chunks that sweeps deleted below the collected bounds.
+    pub orphans_swept: u64,
     pub trim_before: u64,
     pub log_end: u64,
     /// Data segments in the final log that do not count.

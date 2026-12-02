@@ -58,6 +58,10 @@ pub enum Op {
     DeleteChunk {
         chunk: ChunkId,
     },
+    /// Lists every object in [`crate::format::SEGMENTS_DIR`].
+    ListSegments,
+    /// Lists every object in [`crate::format::CHUNKS_DIR`].
+    ListChunks,
 }
 
 /// Version of a stored object as reported by the store, used for compare-and-swap.
@@ -67,11 +71,21 @@ pub struct Version {
     pub version: Option<String>,
 }
 
-/// A successful operation. `body` is empty for writes and deletes.
+/// A successful operation. `body` is empty for writes, deletes and lists, and `listed` is empty
+/// for everything but lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Response {
     pub body: Bytes,
     pub version: Version,
+    pub listed: Vec<Listed>,
+}
+
+/// An object found by a list operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// Object name relative to the log's root, as in [`crate::SegmentId::key`].
+    pub key: String,
+    pub len: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

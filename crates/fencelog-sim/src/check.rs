@@ -18,7 +18,7 @@ pub(crate) struct FinalLog {
 pub(crate) fn check_final_log(store: &SimStore, history: &History) -> Result<FinalLog, String> {
     let manifest = store.manifest().ok_or("the log has no manifest")?;
     let manifest = Manifest::decode(manifest).map_err(|e| e.to_string())?;
-    check_collected(store, history, &manifest)?;
+    check_collected(store, &manifest)?;
 
     let mut log = LiveLog {
         manifest: &manifest,
@@ -81,26 +81,23 @@ pub(crate) fn counting_segments(
     Ok(counting as u64)
 }
 
-/// Only objects that were deleted at least once and then created again by a late write may
-/// exist below the collected bounds, and only fences among the segments.
-fn check_collected(store: &SimStore, history: &History, manifest: &Manifest) -> Result<(), String> {
+/// Collection and the final sweep leave only fences below the collected bounds.
+fn check_collected(store: &SimStore, manifest: &Manifest) -> Result<(), String> {
     let collected_segments = store
         .segment_ids()
         .filter(|&s| s < manifest.segments_collected_before);
     for segment in collected_segments {
         let header =
             SegmentHeader::decode(store.segment(segment).unwrap()).map_err(|e| e.to_string())?;
-        if !header.is_fence() && !history.deleted_segments.contains(&segment) {
+        if !header.is_fence() {
             return Err(format!("data segment {segment} survived collection"));
         }
     }
-    let collected_chunks = store
+    if let Some(chunk) = store
         .chunk_ids()
-        .filter(|&c| c < manifest.chunks_collected_before);
-    for chunk in collected_chunks {
-        if !history.deleted_chunks.contains(&chunk) {
-            return Err(format!("chunk {chunk} survived collection"));
-        }
+        .find(|&c| c < manifest.chunks_collected_before)
+    {
+        return Err(format!("chunk {chunk} survived collection"));
     }
     Ok(())
 }

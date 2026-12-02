@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use bytes::Bytes;
-use fencelog_core::{Claim, Error, IoId, IoResult, Reader, Record, Request, Writer, WriterEvent};
+use fencelog_core::{
+    Claim, Error, IoId, IoResult, Reader, Record, Request, Sweep, Swept, Writer, WriterEvent,
+};
 
 /// One simulated process running a protocol state machine.
 pub(crate) struct Actor {
@@ -22,6 +24,7 @@ pub(crate) enum Machine {
     Claiming(Box<Claim>),
     Writing(Box<Writer>),
     Reading(Box<Reader>),
+    Sweeping(Box<Sweep>),
     Gone,
 }
 
@@ -33,6 +36,7 @@ pub(crate) enum Observation {
     WriterStopped { error: Error, epoch: u64 },
     Delivered(Record),
     ReaderStopped(Error),
+    SweepEnded(Result<Swept, Error>),
 }
 
 impl Actor {
@@ -42,6 +46,10 @@ impl Actor {
 
     pub(crate) fn reading(name: String, reader: Reader, start: u64) -> Actor {
         Actor::new(name, Machine::Reading(Box::new(reader)), start)
+    }
+
+    pub(crate) fn sweeping(name: String, sweep: Sweep) -> Actor {
+        Actor::new(name, Machine::Sweeping(Box::new(sweep)), 0)
     }
 
     fn new(name: String, machine: Machine, expected_offset: u64) -> Actor {
@@ -66,6 +74,10 @@ impl Actor {
 
     pub(crate) fn is_reader(&self) -> bool {
         matches!(self.machine, Machine::Reading(_))
+    }
+
+    pub(crate) fn is_sweeping(&self) -> bool {
+        matches!(self.machine, Machine::Sweeping(_))
     }
 
     pub(crate) fn is_paused(&self, now: Duration) -> bool {
@@ -103,6 +115,7 @@ impl Actor {
             Machine::Claiming(claim) => claim.handle_io(id, result, now),
             Machine::Writing(writer) => writer.handle_io(id, result, now),
             Machine::Reading(reader) => reader.handle_io(id, result, now),
+            Machine::Sweeping(sweep) => sweep.handle_io(id, result, now),
             Machine::Gone => {}
         }
     }
@@ -112,6 +125,7 @@ impl Actor {
             Machine::Claiming(claim) => claim.handle_timeout(now),
             Machine::Writing(writer) => writer.handle_timeout(now),
             Machine::Reading(reader) => reader.handle_timeout(now),
+            Machine::Sweeping(sweep) => sweep.handle_timeout(now),
             Machine::Gone => {}
         }
     }
@@ -121,6 +135,7 @@ impl Actor {
             Machine::Claiming(claim) => claim.poll_timeout(),
             Machine::Writing(writer) => writer.poll_timeout(),
             Machine::Reading(reader) => reader.poll_timeout(),
+            Machine::Sweeping(sweep) => sweep.poll_timeout(),
             Machine::Gone => None,
         }
     }
@@ -186,6 +201,13 @@ impl Actor {
                     },
                 }
             },
+            Machine::Sweeping(sweep) => {
+                requests.extend(std::iter::from_fn(|| sweep.poll_request()));
+                if let Some(outcome) = sweep.poll_outcome() {
+                    observations.push(Observation::SweepEnded(outcome));
+                    self.machine = Machine::Gone;
+                }
+            }
             Machine::Claiming(_) | Machine::Gone => {}
         }
     }

@@ -1,12 +1,13 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::time::Duration;
 
 use bytes::Bytes;
 use fencelog_core::format::{Chunk, MAX_SEGMENT_LEN, Segment};
 use fencelog_core::{
     ChunkId, Claim, CompactionConfig, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader,
-    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, WriterConfig, WriterId,
+    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, Sweep, WriterConfig,
+    WriterId,
 };
 
 use crate::Report;
@@ -17,7 +18,8 @@ use crate::store::SimStore;
 
 const MAX_LIVE_WRITERS: usize = 3;
 const MAX_LIVE_READERS: usize = 3;
-const SETTLE: Duration = Duration::from_secs(10);
+const MAX_LIVE_SWEEPS: usize = 2;
+const SETTLE: Duration = Duration::from_secs(30);
 const FINISH_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Knobs drawn from the seed, so that different seeds stress different regions.
@@ -39,11 +41,15 @@ struct Params {
     trim_chance: f64,
     spawn_writer_chance: f64,
     spawn_reader_chance: f64,
+    sweep_chance: f64,
     crash_chance: f64,
     pause_chance: f64,
     max_pause: Duration,
     hang_rate: f64,
     request_timeout: Duration,
+    /// A request applied after its actor gave up lands within this long, which ends before the
+    /// final writer starts.
+    max_late_apply: Duration,
     outage_chance: f64,
     max_outage: Duration,
 }
@@ -92,11 +98,13 @@ impl Params {
             trim_chance: rng.pick(&[0.0, 0.005, 0.05]),
             spawn_writer_chance: rng.pick(&[0.001, 0.005, 0.02]),
             spawn_reader_chance: rng.pick(&[0.002, 0.01]),
+            sweep_chance: rng.pick(&[0.0, 0.002, 0.01]),
             crash_chance: rng.pick(&[0.0, 0.001, 0.005]),
             pause_chance: rng.pick(&[0.0, 0.002, 0.01]),
             max_pause: rng.millis(10, 5000),
             hang_rate: rng.pick(&[0.0, 0.01, 0.05]),
             request_timeout: rng.millis(50, 3000),
+            max_late_apply: rng.millis(100, SETTLE.as_millis() as u64 - 1000),
             outage_chance: rng.pick(&[0.0, 0.0005, 0.002]),
             max_outage: rng.millis(100, 10_000),
         }
@@ -128,6 +136,7 @@ enum Event {
     EndChaos,
     StartFinalWriter,
     StartFinalReader,
+    StartFinalSweep,
     Finish,
 }
 
@@ -166,9 +175,6 @@ pub(crate) struct History {
     pub(crate) compacted: BTreeMap<u64, Bytes>,
     /// First body created in each slot.
     pub(crate) created: BTreeMap<SegmentId, Bytes>,
-    /// Slots that were deleted at least once.
-    pub(crate) deleted_segments: BTreeSet<SegmentId>,
-    pub(crate) deleted_chunks: BTreeSet<ChunkId>,
 }
 
 pub(crate) struct World {
@@ -185,6 +191,8 @@ pub(crate) struct World {
     history: History,
     final_writer: Option<usize>,
     final_reader: Option<usize>,
+    final_sweep: Option<usize>,
+    final_swept: bool,
     final_acked: bool,
     final_records: Vec<Record>,
     report: Report,
@@ -208,6 +216,8 @@ impl World {
             history: History::default(),
             final_writer: None,
             final_reader: None,
+            final_sweep: None,
+            final_swept: false,
             final_acked: false,
             final_records: Vec::new(),
             report: Report {
@@ -224,6 +234,7 @@ impl World {
         self.schedule(chaos_end, Event::EndChaos);
         self.schedule(chaos_end + SETTLE, Event::StartFinalWriter);
         self.schedule(chaos_end + SETTLE * 2, Event::StartFinalReader);
+        self.schedule(chaos_end + SETTLE * 3, Event::StartFinalSweep);
         self.schedule(chaos_end + SETTLE * 4, Event::Finish);
         while !self.finished {
             let Some(Reverse(next)) = self.queue.pop() else {
@@ -280,9 +291,14 @@ impl World {
                 self.final_reader = Some(index);
                 return self.pump(index);
             }
+            Event::StartFinalSweep => {
+                let index = self.spawn_sweep();
+                self.final_sweep = Some(index);
+                return self.pump(index);
+            }
             Event::Finish => {
-                if self.final_reader_is_behind() && self.now < self.params.chaos_for + FINISH_LIMIT
-                {
+                let waiting = self.final_reader_is_behind() || !self.final_swept;
+                if waiting && self.now < self.params.chaos_for + FINISH_LIMIT {
                     self.schedule(self.now + SETTLE, Event::Finish);
                 } else {
                     self.finished = true;
@@ -348,18 +364,12 @@ impl World {
                     ));
                 }
             }
-            (Op::DeleteSegment { segment }, Ok(_)) => {
-                self.report.segments_deleted += 1;
-                self.history.deleted_segments.insert(*segment);
-            }
+            (Op::DeleteSegment { .. }, Ok(_)) => self.report.segments_deleted += 1,
             (Op::PutChunk { chunk, body }, Ok(_)) => {
                 self.report.chunks_written += 1;
                 self.check_created_chunk(*chunk, body)?;
             }
-            (Op::DeleteChunk { chunk }, Ok(_)) => {
-                self.report.chunks_deleted += 1;
-                self.history.deleted_chunks.insert(*chunk);
-            }
+            (Op::DeleteChunk { .. }, Ok(_)) => self.report.chunks_deleted += 1,
             (Op::PutManifest { .. } | Op::PutSegment { .. }, Err(IoError::Conflict)) => {
                 self.report.conflicts += 1;
             }
@@ -456,6 +466,12 @@ impl World {
             let index = self.spawn_reader(start);
             self.pump(index)?;
         }
+        if self.live_count(Actor::is_sweeping) < MAX_LIVE_SWEEPS
+            && self.rng.chance(self.params.sweep_chance)
+        {
+            let index = self.spawn_sweep();
+            self.pump(index)?;
+        }
         if self.rng.chance(self.params.crash_chance)
             && let Some(index) = self.random_live_actor()
         {
@@ -503,6 +519,13 @@ impl World {
         let reader = Reader::new(start, self.params.reader.clone());
         let name = format!("r{}", self.actors.len());
         self.actors.push(Actor::reading(name, reader, start));
+        self.actors.len() - 1
+    }
+
+    fn spawn_sweep(&mut self) -> usize {
+        let sweep = Sweep::new(self.params.writer.retry.clone());
+        let name = format!("s{}", self.actors.len());
+        self.actors.push(Actor::sweeping(name, sweep));
         self.actors.len() - 1
     }
 
@@ -579,7 +602,7 @@ impl World {
             },
         );
         if self.rng.chance(0.5) {
-            let limit = 2 * self.params.request_timeout.as_millis() as u64;
+            let limit = self.params.max_late_apply.as_millis() as u64;
             let at = self.now + self.rng.millis(0, limit);
             self.schedule(at, Event::ApplyAbandoned { op: request.op });
         }
@@ -655,6 +678,18 @@ impl World {
                     return Err(format!("{name} stopped with {error}"));
                 }
             }
+            Observation::SweepEnded(Ok(swept)) => {
+                self.report.sweeps += 1;
+                self.report.orphans_swept += swept.segments + swept.chunks;
+                if self.final_sweep == Some(index) {
+                    self.final_swept = true;
+                }
+            }
+            Observation::SweepEnded(Err(error)) => {
+                if !matches!(error, Error::Unavailable(_)) || self.final_sweep == Some(index) {
+                    return Err(format!("{name} stopped with {error}"));
+                }
+            }
         }
         Ok(())
     }
@@ -674,6 +709,9 @@ impl World {
     fn verify_end(self) -> Result<Report, String> {
         if !self.final_acked {
             return Err("the final writer could not append after faults stopped".into());
+        }
+        if !self.final_swept {
+            return Err("the final sweep did not finish".into());
         }
         let FinalLog {
             trim_before,

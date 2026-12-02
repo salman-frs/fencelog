@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use fencelog_core::format::{CHUNK_HEADER_LEN, MANIFEST_KEY, SEGMENT_HEADER_LEN};
-use fencelog_core::{ChunkId, IoError, IoResult, Op, Response, SegmentId, Version};
+use fencelog_core::format::{
+    CHUNK_HEADER_LEN, CHUNKS_DIR, MANIFEST_KEY, SEGMENT_HEADER_LEN, SEGMENTS_DIR,
+};
+use fencelog_core::{ChunkId, IoError, IoResult, Listed, Op, Response, SegmentId, Version};
 
 /// A linearizable object store. Every operation takes effect atomically when applied.
 #[derive(Default)]
@@ -38,6 +40,8 @@ impl SimStore {
             Op::GetChunk { chunk } => self.get(&chunk.key(), usize::MAX),
             Op::PutChunk { chunk, body } => self.create(&chunk.key(), body),
             Op::DeleteChunk { chunk } => Ok(self.delete(&chunk.key())),
+            Op::ListSegments => Ok(self.list(SEGMENTS_DIR)),
+            Op::ListChunks => Ok(self.list(CHUNKS_DIR)),
         }
     }
 
@@ -50,7 +54,9 @@ impl SimStore {
     }
 
     pub(crate) fn segment_ids(&self) -> impl Iterator<Item = SegmentId> + '_ {
-        self.numbered("segments/").map(SegmentId)
+        self.objects
+            .keys()
+            .filter_map(|key| SegmentId::from_key(key))
     }
 
     pub(crate) fn chunk(&self, chunk: ChunkId) -> Option<&Bytes> {
@@ -58,14 +64,24 @@ impl SimStore {
     }
 
     pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = ChunkId> + '_ {
-        self.numbered("chunks/").map(ChunkId)
+        self.objects.keys().filter_map(|key| ChunkId::from_key(key))
     }
 
-    fn numbered<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = u64> + 'a {
-        self.objects.keys().filter_map(move |key| {
-            let number = key.strip_prefix(prefix)?;
-            Some(number.parse().expect("object keys are numeric"))
-        })
+    fn list(&self, dir: &str) -> Response {
+        let prefix = format!("{dir}/");
+        let listed = self
+            .objects
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, object)| Listed {
+                key: key.clone(),
+                len: object.body.len() as u64,
+            })
+            .collect();
+        Response {
+            listed,
+            ..Response::default()
+        }
     }
 
     fn create(&mut self, key: &str, body: &Bytes) -> IoResult {
@@ -86,6 +102,7 @@ impl SimStore {
         Ok(Response {
             body: object.body.slice(..len),
             version: version_of(object.version),
+            ..Response::default()
         })
     }
 
@@ -95,8 +112,8 @@ impl SimStore {
         self.objects
             .insert(key.to_owned(), Object { body, version });
         Response {
-            body: Bytes::new(),
             version: version_of(version),
+            ..Response::default()
         }
     }
 }

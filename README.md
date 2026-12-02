@@ -24,6 +24,8 @@ let record = records.next().await.unwrap()?;
 
 A writer commits one segment at a time by default. Set `WriterConfig::pipeline_depth` to keep several segment writes in flight, which raises throughput and cuts latency when batches fill up, at the cost of more segments under steady load and about one more GET per seek.
 
+A write that times out may still land after the writer deleted its segment or chunk. Such orphans are not part of the log, but they take up storage. `log.sweep()` lists the log's objects and deletes the orphans. It needs permission to list objects, which writers and readers do not, and it can run in any process alongside them, for example once a day.
+
 The store can be any [`object_store`](https://docs.rs/object_store) implementation that supports conditional writes (`If-None-Match` and `If-Match`) and strong read-after-write consistency. CI runs the [conformance suite](CONTRIBUTING.md#conformance) on SeaweedFS (S3 API) and Azurite (Azure Blob API).
 
 ## Crates

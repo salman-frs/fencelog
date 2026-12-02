@@ -6,8 +6,8 @@ use bytes::Bytes;
 use fencelog_core::format::{RECORD_PREFIX_LEN, SEGMENT_HEADER_LEN, Segment};
 use fencelog_core::{
     ChunkId, Claim, CompactionConfig, Error, IoError, IoId, IoResult, LogId, Manifest, Op, Reader,
-    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, Writer, WriterConfig,
-    WriterEvent, WriterId,
+    ReaderConfig, Record, Request, RetryPolicy, SegmentHeader, SegmentId, Sweep, Swept, Writer,
+    WriterConfig, WriterEvent, WriterId,
 };
 use fencelog_sim::SimStore;
 
@@ -42,6 +42,15 @@ impl Machine for Reader {
     }
     fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration) {
         Reader::handle_io(self, id, result, now);
+    }
+}
+
+impl Machine for Sweep {
+    fn poll_request(&mut self) -> Option<Request> {
+        Sweep::poll_request(self)
+    }
+    fn handle_io(&mut self, id: IoId, result: IoResult, now: Duration) {
+        Sweep::handle_io(self, id, result, now);
     }
 }
 
@@ -998,4 +1007,58 @@ fn trimmed_floor_inside_a_pipelined_run_keeps_the_rest_readable() {
     assert_eq!(manifest(&mut store).segment_floor, SegmentId(4));
     assert_eq!(segment_at(&mut store, 4).header.depends_on, 2);
     assert_eq!(read_from(&mut store, 2), records(&["r0", "r1", "r2"])[2..]);
+}
+
+fn sweep(store: &mut SimStore) -> Swept {
+    let mut sweep = Sweep::new(RetryPolicy::default());
+    settle(&mut sweep, store);
+    sweep
+        .poll_outcome()
+        .expect("sweep finished")
+        .expect("sweep succeeded")
+}
+
+#[test]
+fn sweep_deletes_late_copies_of_collected_objects_and_keeps_fences() {
+    let mut store = SimStore::default();
+    assert_eq!(sweep(&mut store), Swept::default(), "there is no log yet");
+
+    let mut writer = claim_with(&mut store, 1, compacting(2));
+    writer.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    let (write, _) = segment_write(&mut writer);
+    let late_segment_write = write.op.clone();
+    execute(&mut writer, &mut store, write);
+    settle(&mut writer, &mut store);
+    let chunk = ChunkId(1);
+    let late_chunk_write = Op::PutChunk {
+        chunk,
+        body: store.apply(&Op::GetChunk { chunk }).unwrap().body,
+    };
+    append(&mut writer, &mut store, "r1");
+    trim(&mut writer, &mut store, 1);
+    let collected = manifest(&mut store);
+    assert_eq!(
+        (
+            collected.segments_collected_before,
+            collected.chunks_collected_before
+        ),
+        (SegmentId(3), ChunkId(2)),
+        "compaction collected segment 2 and the trim collected chunk 1"
+    );
+
+    store.apply(&late_segment_write).unwrap();
+    store.apply(&late_chunk_write).unwrap();
+    assert_eq!(
+        sweep(&mut store),
+        Swept {
+            segments: 1,
+            chunks: 1
+        }
+    );
+    assert!(exists(&mut store, 1), "the claim's fence was kept");
+    assert!(!exists(&mut store, 2) && !chunk_exists(&mut store, 1));
+    assert_eq!(read_from(&mut store, 1), records(&["r0", "r1"])[1..]);
+
+    append(&mut writer, &mut store, "r2");
+    assert_eq!(read_from(&mut store, 1), records(&["r0", "r1", "r2"])[1..]);
 }

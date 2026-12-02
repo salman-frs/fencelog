@@ -30,24 +30,24 @@ brew install just cargo-nextest cargo-deny
 
 ## Protocol model
 
-[spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. Compaction may replace any run of segments that starts at the segment floor and ends at or right after a segment that counts, which covers every chunk size. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes and compaction multiply the state space, so each configuration enables only what it needs.
+[spec/protocol.qnt](spec/protocol.qnt) models the claim, writer and reader state machines of `fencelog-core` in [Quint](https://quint-lang.org). The store applies each request atomically, writes may time out and land later, and any process may pause or stop for good. Compaction may replace any run of segments that starts at the segment floor and ends at or right after a segment that counts, which covers every chunk size. A sweep lists each orphan at any point and deletes it at any later point. The model checks the invariants from [spec/format.md](spec/format.md#invariants), and its `observation` definitions show that the hard cases are reachable. Late writes and compaction multiply the state space, so each configuration enables only what it needs.
 
-| Configuration | Appends of each writer session | Pipeline depths | Readers | Writes that time out | Compaction | Probes |
-|---|---|---|---|---|---|---|
-| `writers` | 1, 1 | 1, 1 | 0 | All | No | Gallop and bisect |
-| `readers` | 2, 1 | 1, 1 | 1 | None | No | Gallop and bisect |
-| `claims` | 1, 0, 0, 0 | 1, 1, 1, 1 | 0 | None | No | Gallop and bisect |
-| `compaction` | 2 | 1 | 0 | Manifest and chunk writes | Yes | Gallop and bisect |
-| `compactedReads` | 2 | 1 | 1 | None | Yes | Gallop and bisect |
-| `seeks` | 1, 1 | 1, 1 | 1 | None | No | Any order |
-| `compactedSeeks` | 2 | 1 | 1 | None | Yes | Any order |
-| `pipelinedReads` | 2, 1 | 2, 1 | 1 | None | No | Gallop and bisect |
-| `pipelinedCompaction` | 2, 0 | 2, 1 | 0 | None | Yes | Gallop and bisect |
-| `wideWindow` | 3, 2 | 3, 1 | 0 | None | No | Gallop and bisect |
+| Configuration | Appends of each writer session | Pipeline depths | Readers | Writes that time out | Compaction | Sweeps | Probes |
+|---|---|---|---|---|---|---|---|
+| `writers` | 1, 1 | 1, 1 | 0 | All | No | Yes | Gallop and bisect |
+| `readers` | 2, 1 | 1, 1 | 1 | None | No | No | Gallop and bisect |
+| `claims` | 1, 0, 0, 0 | 1, 1, 1, 1 | 0 | None | No | No | Gallop and bisect |
+| `compaction` | 2 | 1 | 0 | Manifest and chunk writes | Yes | Yes | Gallop and bisect |
+| `compactedReads` | 2 | 1 | 1 | None | Yes | No | Gallop and bisect |
+| `seeks` | 1, 1 | 1, 1 | 1 | None | No | No | Any order |
+| `compactedSeeks` | 2 | 1 | 1 | None | Yes | No | Any order |
+| `pipelinedReads` | 2, 1 | 2, 1 | 1 | None | No | No | Gallop and bisect |
+| `pipelinedCompaction` | 2, 0 | 2, 1 | 0 | None | Yes | No | Gallop and bisect |
+| `wideWindow` | 3, 2 | 3, 1 | 0 | None | No | No | Gallop and bisect |
 
 In `wideWindow`, a claim that fenced only its first slot would let a stale segment follow the new writer's segments, which `just spec-sim` finds. `just spec-check` leaves it out, since it has far more appends than the other configurations.
 
-A late segment write lands only in an empty slot, as the write of a paused writer would, unless its slot was collected, which `writers` covers. So the pipelined configurations leave late writes out. In `pipelinedCompaction`, the second writer appends nothing. Its fence can still take a slot inside the first writer's pipeline, which then writes the void batches again after a stale segment that compaction has to pass.
+A late segment write lands only in an empty slot, as the write of a paused writer would, unless its slot was collected, which `writers` covers. Sweeps only have orphans to delete where segment or chunk writes land late, so only `writers` and `compaction` run them. So the pipelined configurations leave late writes out. In `pipelinedCompaction`, the second writer appends nothing. Its fence can still take a slot inside the first writer's pipeline, which then writes the void batches again after a stale segment that compaction has to pass.
 
 Reader and trim searches in `seeks` and `compactedSeeks` may probe any slot they have left, which covers every estimate of a guided search. Each probe then branches into one state per slot, so the larger configurations only gallop and bisect.
 
