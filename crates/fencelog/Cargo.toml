@@ -1,6 +1,6 @@
 [package]
 name = "fencelog"
-description = "Durable, append-only logs on object storage such as S3."
+description = "Append-only logs in an object storage bucket, with one fenced writer and any number of readers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,15 +14,15 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
-bytes = "1.12"
-futures-core = "0.3"
-getrandom = "0.4"
-object_store = { version = "0.14", default-features = false }
-fencelog-core = { version = "0.4.0", path = "../fencelog-core" }
-tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
+bytes.workspace = true
+fencelog-core.workspace = true
+futures-core.workspace = true
+getrandom.workspace = true
+object_store.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
-futures = "0.3"
-object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "gcp"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
-url = "2.5"
+futures.workspace = true
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+url.workspace = true

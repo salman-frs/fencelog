@@ -9,8 +9,22 @@ rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/salman-frs/fencelog"
 readme = "README.md"
-keywords = ["log", "wal", "object-storage", "s3", "append-only"]
+keywords = ["log", "wal", "write-ahead-log", "object-storage", "s3"]
 categories = ["database-implementations", "asynchronous"]
+
+[workspace.dependencies]
+async-trait = "0.1.92"
+bytes = "1.12"
+clap = "4.6"
+crc32c = "0.6"
+fencelog = { version = "0.4.0", path = "crates/fencelog" }
+fencelog-core = { version = "0.4.0", path = "crates/fencelog-core" }
+futures = "0.3"
+futures-core = "0.3"
+getrandom = "0.4"
+object_store = { version = "0.14", default-features = false }
+tokio = "1.54"
+url = "2.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

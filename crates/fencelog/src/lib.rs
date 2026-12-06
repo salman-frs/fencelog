@@ -1,18 +1,19 @@
-//! Embeddable log on object storage.
+//! Append-only logs in an object storage bucket, with one fenced writer and any number of readers.
 //!
-//! A [`Log`] turns a prefix in any [`ObjectStore`] with conditional writes into an append-only
-//! log with one writer at a time and any number of readers. Claiming a [`Writer`] fences the
-//! previous one. The writer compacts runs of small segments into chunks in the background, so
-//! that reading a long log from the start takes few requests.
+//! A [`Log`] is a path in an [`ObjectStore`] that supports conditional writes. [`Log::writer`]
+//! claims the log and returns the only [`Writer`] that can append to it. [`Log::read_from`]
+//! returns a [`Reader`], a stream of records that waits for new ones at the end of the log. The
+//! protocol behind this is specified in
+//! [`spec/format.md`](https://github.com/salman-frs/fencelog/blob/main/spec/format.md).
 //!
 //! ```
 //! # #[tokio::main(flavor = "current_thread")]
 //! # async fn main() -> fencelog::Result<()> {
 //! use std::sync::Arc;
 //!
+//! use fencelog::{Log, Options};
 //! use futures::StreamExt;
 //! use object_store::memory::InMemory;
-//! use fencelog::{Log, Options};
 //!
 //! let log = Log::new(Arc::new(InMemory::new()), "orders", Options::default());
 //!
@@ -25,6 +26,102 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Writing
+//!
+//! [`Writer::append`] returns a record's offset once the record is stored. Appends that arrive
+//! while a commit is in flight are committed together in the next one, so a process that needs
+//! throughput runs many appends at once instead of awaiting each in turn:
+//!
+//! ```
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> fencelog::Result<()> {
+//! # use std::sync::Arc;
+//! # use fencelog::{Log, Options};
+//! # let log = Log::new(Arc::new(object_store::memory::InMemory::new()), "orders", Options::default());
+//! let writer = log.writer().await?;
+//! let appends = (0..100).map(|i| writer.append(format!("order {i}")));
+//! let offsets = futures::future::try_join_all(appends).await?;
+//! assert_eq!(offsets.len(), 100);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Once a commit fails, the writer stops, and every later call fails with the same error.
+//! [`Error::Fenced`] means that a newer writer has claimed the log, so this process should stop
+//! writing. [`Error::Unavailable`] means that the store kept failing, and the appends that failed
+//! may or may not be in the log. Claim a new writer to find out: the log below its
+//! [`Writer::start_offset`] is final.
+//!
+//! [`Log::writer`] fails with [`Error::Contended`] when the previous writer kept committing for
+//! the whole claim. That writer can still commit, and a later claim may succeed.
+//!
+//! # Rebuilding state after a restart
+//!
+//! A process that keeps state built from the log, such as a database that replays its
+//! write-ahead log, claims the writer first and then reads the log up to
+//! [`Writer::start_offset`]. After the claim no other process can add records, so the replay sees
+//! everything that was committed before it.
+//!
+//! ```
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> fencelog::Result<()> {
+//! # use std::sync::Arc;
+//! # use fencelog::{Log, Options};
+//! # use futures::StreamExt;
+//! # let log = Log::new(Arc::new(object_store::memory::InMemory::new()), "orders", Options::default());
+//! # let previous = log.writer().await?;
+//! # previous.append("first order").await?;
+//! # previous.append("second order").await?;
+//! # drop(previous);
+//! let writer = log.writer().await?;
+//! let end = writer.start_offset();
+//!
+//! let mut state = Vec::new();
+//! let mut next = 0;
+//! let mut records = log.read_from(next);
+//! while next < end {
+//!     let record = records.next().await.expect("a reader yields an error before it ends")?;
+//!     next = record.offset + 1;
+//!     state.push(record.data);
+//! }
+//! assert_eq!(state, ["first order", "second order"]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Reading
+//!
+//! A [`Reader`] keeps no state outside the process. To continue after a restart, store the offset
+//! of the last record you processed and read from the one after it. Reading a log that doesn't
+//! exist yet waits for its first writer.
+//!
+//! The stream ends after its first error. [`Error::Trimmed`] means that the requested records
+//! are gone, and its `trim_before` is the first offset still in the log. After
+//! [`Error::Unavailable`], open a new reader from the offset after the last record you received.
+//!
+//! # Trimming and sweeping
+//!
+//! The log grows until you trim it. Once the records below an offset are no longer needed, for
+//! example because a snapshot covers them, call [`Writer::trim_before`]. Readers that start below
+//! the offset fail with [`Error::Trimmed`]. The writer deletes the trimmed objects after
+//! [`WriterConfig::deletion_grace`], which gives readers that are still reading them time to
+//! finish.
+//!
+//! A write that times out can land after the writer has deleted its object, and the orphan it
+//! leaves only costs storage. Call [`Log::sweep`] from time to time to delete orphans.
+//!
+//! # Store requirements
+//!
+//! The store must support conditional writes (`If-None-Match: *` and `If-Match`) and strong
+//! read-after-write consistency, as the S3, Google Cloud Storage and Azure Blob Storage backends
+//! of `object_store` do. Readers only send GET requests, so they need nothing more than read
+//! access. Writers send GET, PUT and DELETE requests. A sweep reads the manifest, lists the log's
+//! objects and deletes orphans.
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../README.md")]
+struct ReadmeDoctests;
 
 mod clock;
 mod reader;

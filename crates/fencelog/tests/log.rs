@@ -117,10 +117,12 @@ async fn new_writer_fences_the_old_one_and_continues_the_log() {
     for store in stores() {
         let log = Log::new(store, unique_path("fencing"), fast_options());
         let old = log.writer().await.unwrap();
+        assert_eq!(old.start_offset(), 0);
         assert_eq!(old.append("from old").await.unwrap(), 0);
 
         let new = log.writer().await.unwrap();
         assert!(new.epoch() > old.epoch());
+        assert_eq!(new.start_offset(), 1);
         assert_eq!(old.append("too late").await, Err(Error::Fenced));
         assert_eq!(new.append("from new").await.unwrap(), 1);
 

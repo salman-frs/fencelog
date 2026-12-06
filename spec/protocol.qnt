@@ -1519,6 +1519,8 @@ module fencelog {
   )
 }
 
+// The only configuration where segment writes land late. Elsewhere a late segment write acts like a
+// slow writer, except in a collected slot. Sweeps only find orphans after late writes.
 module writers {
   import fencelog(
     APPENDS = Map("a" -> 1, "b" -> 1),
@@ -1623,6 +1625,8 @@ module pipelinedReads {
   ).*
 }
 
+// b appends nothing, but its fence lands inside a's pipeline, so a writes its void batches again
+// after a stale segment that compaction has to pass.
 module pipelinedCompaction {
   import fencelog(
     APPENDS = Map("a" -> 2, "b" -> 0),
@@ -1636,6 +1640,8 @@ module pipelinedCompaction {
   ).*
 }
 
+// Catches a claim that fences only its first slot, which lets a stale segment follow the new
+// writer's segments. Too large for TLC, so only `just spec-sim` runs it.
 module wideWindow {
   import fencelog(
     APPENDS = Map("a" -> 3, "b" -> 2),
