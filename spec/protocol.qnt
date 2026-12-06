@@ -599,7 +599,10 @@ module fencelog {
           moveTo(store, Stopped)
         else
           moveTo(store, Claiming(propose(w, claim, current, store.version)))
-      | NoManifest => moveTo(store, Stopped)
+      // A create that conflicted while the manifest was missing is sent again.
+      | NoManifest =>
+        if (p.expected == 0) claiming(store, claim, WriteManifest({ ...p, checking: false }))
+        else moveTo(store, Stopped)
     }
     | FindTail(s) =>
       val slot = probe(s.search)
@@ -629,7 +632,8 @@ module fencelog {
             val search = observe(tailSearch(f.slot), f.slot, Present(found))
             val lost = { ...claim, lostFenceSlots: claim.lostFenceSlots + 1, headers: Map(f.slot -> Present(found)) }
             claiming(store, lost, FindTail({ manifest: f.manifest, search: search }))
-        | Absent => moveTo(store, Stopped)
+        // The fence conflicted while the slot was empty, so it is sent again.
+        | Absent => claiming(store, claim, Fence({ ...f, checking: false }))
       }
     | Confirm(c) => match store.manifest {
       | Stored(current) =>
@@ -738,7 +742,8 @@ module fencelog {
             { store: store, writer: withState(writer, index, LostWrite), stopped: false }
           else
             { store: store, writer: writer, stopped: true }
-        | Absent => { store: store, writer: writer, stopped: true }
+        // The write conflicted while the slot was empty, so it is sent again.
+        | Absent => { store: store, writer: withState(writer, index, Writing), stopped: false }
       }
       | _ => { store: store, writer: writer, stopped: false }
     }
@@ -961,7 +966,8 @@ module fencelog {
           active(store, chunkWritten(writer, found))
         else
           moveTo(store, Broken)
-      | NoChunk => moveTo(store, Stopped)
+      // The chunk write conflicted while the chunk was missing, and compaction starts over.
+      | NoChunk => active(store, { ...writer, maintenance: Rest })
     }
     | UpdateManifest(p) =>
       if (not(p.checking))

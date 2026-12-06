@@ -170,6 +170,17 @@ impl Lane {
         });
     }
 
+    /// Starts `op` once `at` has passed.
+    pub(crate) fn start_at(&mut self, op: Op, at: Duration) {
+        assert!(self.is_idle(), "a lane runs one operation at a time");
+        self.current = Some(Attempt {
+            op,
+            sent_as: None,
+            failures: 0,
+            resend_at: at,
+        });
+    }
+
     /// Takes the result of the request this lane [`owns`](Lane::owns).
     pub(crate) fn complete(
         &mut self,
@@ -213,6 +224,31 @@ impl Lane {
 
 pub(crate) fn earliest(deadlines: impl IntoIterator<Item = Option<Duration>>) -> Option<Duration> {
     deadlines.into_iter().flatten().min()
+}
+
+/// Conditional creates that conflicted although the object was missing. S3 answers `409` while a
+/// conflicting request on the key is in flight, and object_store reports that like a taken key,
+/// so the create is sent again as after a timeout.
+#[derive(Debug, Default)]
+pub(crate) struct ConflictRetries {
+    failures: u32,
+}
+
+impl ConflictRetries {
+    /// When to send the create again, or the error once the retry policy is exhausted.
+    pub(crate) fn resend_at(
+        &mut self,
+        now: Duration,
+        retry: &RetryPolicy,
+    ) -> Result<Duration, Error> {
+        self.failures += 1;
+        if self.failures >= retry.max_attempts {
+            return Err(Error::Unavailable(
+                "conditional creates kept conflicting while the object was missing".into(),
+            ));
+        }
+        Ok(now.saturating_add(retry.backoff(self.failures)))
+    }
 }
 
 /// Maps a result the protocol does not expect for an operation, or the last failure of an

@@ -313,15 +313,22 @@ impl World {
             op,
             Op::PutManifest { .. } | Op::PutSegment { .. } | Op::PutChunk { .. }
         );
+        let is_create = matches!(
+            op,
+            Op::PutManifest { expected: None, .. } | Op::PutSegment { .. } | Op::PutChunk { .. }
+        );
         let fault =
             self.chaos && (self.now < self.outage_until || self.rng.chance(self.params.fault_rate));
-        let result = match (fault, self.rng.below(3)) {
+        let result = match (fault, self.rng.below(4)) {
             (true, 0) => Err(unavailable("request lost")),
             (true, 1) => {
                 let result = self.store.apply(&op);
                 self.record_applied(&op, &result)?;
                 Err(unavailable("response lost"))
             }
+            // S3 answers 409 ConditionalRequestConflict while a conflicting request is in flight,
+            // and object_store reports it like a taken key.
+            (true, 2) if is_create => Err(IoError::Conflict),
             (true, _) if is_put => {
                 let result = self.store.apply(&op);
                 self.record_applied(&op, &result)?;
@@ -505,13 +512,10 @@ impl World {
             pipeline_depth,
             ..self.params.writer.clone()
         };
-        let claim = Claim::new(
-            WriterId(self.rng.next_u128()),
-            LogId(self.rng.next_u128()),
-            config,
-        );
+        let writer_id = WriterId(self.rng.next_u128());
+        let claim = Claim::new(writer_id, LogId(self.rng.next_u128()), config);
         let name = format!("w{}", self.actors.len());
-        self.actors.push(Actor::claiming(name, claim));
+        self.actors.push(Actor::claiming(name, writer_id, claim));
         self.actors.len() - 1
     }
 
@@ -672,7 +676,16 @@ impl World {
                 }
                 self.writer_failed(&name, error)?;
             }
-            Observation::ClaimFailed(error) => self.writer_failed(&name, error)?,
+            Observation::ClaimFailed(error) => {
+                let claimant = self.actors[index].writer_id;
+                let newest = self.store_manifest().map(|m| m.writer_id);
+                if error == Error::Fenced && newest == claimant {
+                    return Err(format!(
+                        "{name} failed its claim as fenced but holds the newest claim"
+                    ));
+                }
+                self.writer_failed(&name, error)?;
+            }
             Observation::ReaderStopped(error) => {
                 if !matches!(error, Error::Trimmed { .. } | Error::Unavailable(_)) {
                     return Err(format!("{name} stopped with {error}"));

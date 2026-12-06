@@ -9,7 +9,8 @@ use crate::format::{
     SEGMENT_HEADER_LEN, Segment, SegmentHeader, SegmentId, WriterId, stored_record_len,
 };
 use crate::io::{
-    Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Version, earliest, unexpected,
+    Completion, ConflictRetries, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Version,
+    earliest, unexpected,
 };
 use crate::search::Search;
 use crate::{Error, WriterConfig};
@@ -112,6 +113,7 @@ struct SegmentWrite {
     segment: Segment,
     lane: Lane,
     state: WriteState,
+    conflict_retries: ConflictRetries,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,6 +226,13 @@ impl ChunkBuilder {
         self.len += stored_records_len(&segment.records);
         self.records.extend(segment.records);
         Ok(())
+    }
+}
+
+fn put_segment(segment: &Segment) -> Op {
+    Op::PutSegment {
+        segment: segment.header.segment,
+        body: segment.encode(),
     }
 }
 
@@ -361,7 +370,7 @@ impl Writer {
         let outcome = if let Some(index) = self.pipeline.iter().position(|w| w.lane.owns(id)) {
             let write = &mut self.pipeline[index];
             match write.lane.complete(result, now, &self.config.retry) {
-                Completion::Done(result) => self.on_write_result(index, result),
+                Completion::Done(result) => self.on_write_result(index, result, now),
                 Completion::Retrying => Ok(()),
             }
         } else if self.maintenance_lane.owns(id) {
@@ -447,20 +456,22 @@ impl Writer {
         };
         let segment = Segment { header, records };
         let mut lane = Lane::default();
-        let op = Op::PutSegment {
-            segment: segment.header.segment,
-            body: segment.encode(),
-        };
-        lane.start(op, &mut self.outbox);
+        lane.start(put_segment(&segment), &mut self.outbox);
         self.next_segment = self.next_segment.next();
         self.pipeline.push_back(SegmentWrite {
             segment,
             lane,
             state: WriteState::Writing,
+            conflict_retries: ConflictRetries::default(),
         });
     }
 
-    fn on_write_result(&mut self, index: usize, result: IoResult) -> Result<(), Error> {
+    fn on_write_result(
+        &mut self,
+        index: usize,
+        result: IoResult,
+        now: Duration,
+    ) -> Result<(), Error> {
         let log_id = self.manifest.log_id;
         let epoch = self.manifest.epoch;
         let write = &mut self.pipeline[index];
@@ -482,7 +493,11 @@ impl Writer {
                     return Err(Error::Fenced);
                 }
             }
-            (WriteState::CheckingOwner, Err(IoError::NotFound)) => return Err(Error::Fenced),
+            (WriteState::CheckingOwner, Err(IoError::NotFound)) => {
+                let resend_at = write.conflict_retries.resend_at(now, &self.config.retry)?;
+                write.lane.start_at(put_segment(&write.segment), resend_at);
+                write.state = WriteState::Writing;
+            }
             (_, Err(error)) => return Err(unexpected(error)),
             (WriteState::Stored | WriteState::Lost, Ok(_)) => {
                 unreachable!("a finished segment write has no request")
@@ -844,8 +859,12 @@ impl Writer {
                 }
                 self.chunk_written(&found);
             }
-            (Maintenance::CheckChunkWrite(_), Err(IoError::NotFound)) => {
-                return Err(Error::Fenced);
+            // Compaction starts over after a pause, as after any other unavailable request.
+            (Maintenance::CheckChunkWrite(chunk), Err(IoError::NotFound)) => {
+                return Err(Error::Unavailable(format!(
+                    "chunk {} conflicted but is missing",
+                    chunk.chunk
+                )));
             }
             (Maintenance::UpdateManifest(proposal), Ok(response)) => {
                 self.manifest_updated(proposal.manifest, response.version, now);

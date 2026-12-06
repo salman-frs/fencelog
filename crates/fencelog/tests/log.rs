@@ -409,6 +409,39 @@ async fn hung_requests_time_out_and_are_retried() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn appends_wait_while_pending_records_fill_the_buffer() {
+    for store in stores() {
+        let store = Arc::new(ThrottledStore::new(store, ThrottleConfig::default()));
+        let options = Options {
+            request_timeout: Duration::from_millis(100),
+            max_pending_bytes: 1000,
+            ..fast_options()
+        };
+        let log = Log::new(store.clone(), unique_path("backpressure"), options);
+        let writer = log.writer().await.unwrap();
+
+        let set_put_wait = |wait| store.config_mut(|config| config.wait_put_per_call = wait);
+        set_put_wait(Duration::from_secs(60 * 60));
+        let first = writer.append(vec![b'a'; 600]);
+        tokio::pin!(first);
+        assert!(
+            timeout(Duration::from_millis(50), &mut first)
+                .await
+                .is_err()
+        );
+        let second = timeout(Duration::from_millis(200), writer.append(vec![b'b'; 600])).await;
+        assert!(second.is_err(), "the second append waits for room");
+        set_put_wait(Duration::ZERO);
+
+        assert_eq!(timeout(PATIENCE, first).await.unwrap().unwrap(), 0);
+        assert_eq!(writer.append("c").await.unwrap(), 1);
+        let mut reader = log.read_from(0);
+        assert_eq!(next_data(&mut reader).await, (0, "a".repeat(600)));
+        assert_eq!(next_data(&mut reader).await, (1, "c".to_owned()));
+    }
+}
+
 /// Runs `work` while every request to `store` hangs for an hour, until the hang ends after a
 /// moment.
 async fn through_a_hang<T>(

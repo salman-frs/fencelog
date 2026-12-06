@@ -64,7 +64,9 @@ Each log has a single writer, so its append rate is capped by what one process c
 
 Fencelog works with any [`object_store`](https://docs.rs/object_store) backend that supports conditional writes (`If-None-Match` and `If-Match`) and has strong read-after-write consistency. S3, Google Cloud Storage and Azure Blob Storage provide both. CI runs the conformance suite against SeaweedFS for the S3 API and Azurite for the Azure Blob API. GCS has no usable emulator and isn't tested in CI, but you can [run the suite against your own bucket](CONTRIBUTING.md#testing-another-store).
 
-A write that times out can still land after the writer has deleted the object it was writing. The orphan it leaves behind is never read and only costs storage. Run `log.sweep()` from any process, for example once a day, to delete orphans. Sweeping lists objects, which writers and readers never do, so that process needs list permission.
+Writers and readers find the end of the log by reading objects that don't exist yet, so they must be able to tell a missing object from a forbidden one. On S3, give them `s3:ListBucket` on the bucket as well as `s3:GetObject`, and `s3:PutObject` and `s3:DeleteObject` for writers. Without `s3:ListBucket`, S3 answers `403 Access Denied` instead of `404 Not Found` for a missing object, and every writer and reader fails.
+
+A write that times out can still land after the writer has deleted the object it was writing. The orphan it leaves behind is never read and only costs storage. Run `log.sweep()` from any process, for example once a day, to delete orphans. A sweep lists the log's objects, reads the manifest and deletes orphans.
 
 ## Crates
 

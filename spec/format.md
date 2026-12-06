@@ -113,6 +113,7 @@ A claim makes a process the only writer of the log.
 4. Create a fence in the empty slot. If the slot is taken, look for the first empty slot again:
    - A segment from a newer epoch in the slot means a newer claim has won, and this claim fails as fenced.
    - An earlier writer that keeps committing can keep taking the slot. After a configured number of taken slots, the claim fails as contended.
+   - An empty slot means that the fence write failed without effect, and the claim sends it again, as described under [commit](#commit).
 5. Create fences in the slots that follow, until the number of fences, the first one included, reaches the `pipeline_depth` that step 1 read. Earlier writers may still write these slots, and nothing they write there counts, because it depends on the slot of the first fence. A slot that holds a segment from a newer epoch fails the claim as fenced.
 6. Read the manifest again. The claim succeeds only if its epoch is still the one from step 1.
 
@@ -126,9 +127,12 @@ When a segment write gets `412`, the writer reads the header in that slot:
 
 - If it is the header the writer wrote, an earlier attempt succeeded.
 - If it is a fence from a lower epoch, a claim that lost to this writer's claim placed it. The write has lost its slot, and every later write in flight is void, because those segments depend on that slot. Once all writes in flight have finished, the writer writes the batches of the lost and void writes again, in order, starting with a `depends_on` of zero.
+- If the slot is empty, the write failed without effect, as described below.
 - Anything else means the writer is fenced.
 
 On a timeout or a `5xx`, the writer sends the same bytes again. Every request has a timeout, and a request that timed out may still take effect later. The checks above cover that case.
+
+A conditional create can also fail while the object is missing. S3 answers `409 ConditionalRequestConflict` while a conflicting request on the same key is in flight, such as the writer's own earlier attempt that timed out, and clients report that like a `412`. A create that conflicted and then finds its object missing neither took effect nor lost, so it is sent again with the same bytes, as after a timeout and within the retry limit. This holds for segments, fences, chunks and the claim's first manifest. Sending the same bytes again never adds anything a late copy of the first attempt couldn't, so the checks above still decide the outcome.
 
 When a manifest write gets `412`, the writer reads the manifest and compares it with the bytes it wrote. If they differ but the stored manifest still has the writer's epoch, an earlier write by the same writer took effect late. Within an epoch only its writer changes the manifest, so the writer adopts the stored manifest and continues. Every manifest write of a writer sets `pipeline_depth` to the writer's own depth, since its claim fenced every slot that earlier writers could still write.
 
@@ -152,6 +156,7 @@ Compaction replaces a run of segments that starts at `segment_floor` with chunk 
 2. Create the chunk with `first_segment` set to `segment_floor` and `end_segment` set to the first segment it doesn't hold.
    - On `412`, read the header of the stored chunk. If it starts at `segment_floor`, an earlier attempt by this writer or an earlier one built it from the same segments, and the writer uses that chunk in place of its own.
    - Any other header means the log is corrupt.
+   - A missing chunk means that the write failed without effect, and compaction starts over after a pause.
 3. Write the manifest with `next_chunk + 1`, with `segment_floor` set to the chunk's `end_segment`, and with `compacted_before` set to the chunk's end offset if the chunk holds records. If no chunk was live and this one holds no records, `chunk_floor` moves past it too.
 4. Delete the replaced segments the same way as trimmed ones.
 

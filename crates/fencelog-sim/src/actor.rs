@@ -4,11 +4,14 @@ use std::time::Duration;
 use bytes::Bytes;
 use fencelog_core::{
     Claim, Error, IoId, IoResult, Reader, Record, Request, Sweep, Swept, Writer, WriterEvent,
+    WriterId,
 };
 
 /// One simulated process running a protocol state machine.
 pub(crate) struct Actor {
     pub(crate) name: String,
+    /// Identity of a writer's claim.
+    pub(crate) writer_id: Option<WriterId>,
     pub(crate) machine: Machine,
     pub(crate) paused_until: Duration,
     /// Deadline of the timer currently scheduled for this actor.
@@ -40,8 +43,11 @@ pub(crate) enum Observation {
 }
 
 impl Actor {
-    pub(crate) fn claiming(name: String, claim: Claim) -> Actor {
-        Actor::new(name, Machine::Claiming(Box::new(claim)), 0)
+    pub(crate) fn claiming(name: String, writer_id: WriterId, claim: Claim) -> Actor {
+        Actor {
+            writer_id: Some(writer_id),
+            ..Actor::new(name, Machine::Claiming(Box::new(claim)), 0)
+        }
     }
 
     pub(crate) fn reading(name: String, reader: Reader, start: u64) -> Actor {
@@ -55,6 +61,7 @@ impl Actor {
     fn new(name: String, machine: Machine, expected_offset: u64) -> Actor {
         Actor {
             name,
+            writer_id: None,
             machine,
             paused_until: Duration::ZERO,
             timer_at: None,

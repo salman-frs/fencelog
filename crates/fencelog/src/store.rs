@@ -112,7 +112,7 @@ impl Store {
             .inner
             .get_opts(&self.path(key), options)
             .await
-            .map_err(io_error)?;
+            .map_err(get_error)?;
         let version = Version {
             e_tag: result.meta.e_tag.clone(),
             version: result.meta.version.clone(),
@@ -148,6 +148,15 @@ impl Store {
         let mut path = self.root.clone();
         path.extend(key.split('/'));
         path
+    }
+}
+
+fn get_error(error: object_store::Error) -> IoError {
+    match error {
+        object_store::Error::PermissionDenied { .. } => IoError::Unavailable(format!(
+            "{error}. S3 denies reading a missing object unless the caller also has s3:ListBucket"
+        )),
+        other => io_error(other),
     }
 }
 
