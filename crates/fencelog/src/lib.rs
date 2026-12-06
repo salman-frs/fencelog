@@ -47,6 +47,9 @@
 //! # }
 //! ```
 //!
+//! Appends wait while the records that are not durable yet take up
+//! [`Options::max_pending_bytes`], so a slow store holds appenders back instead of filling memory.
+//!
 //! Once a commit fails, the writer stops, and every later call fails with the same error.
 //! [`Error::Fenced`] means that a newer writer has claimed the log, so this process should stop
 //! writing. [`Error::Unavailable`] means that the store kept failing, and the appends that failed
@@ -115,9 +118,12 @@
 //!
 //! The store must support conditional writes (`If-None-Match: *` and `If-Match`) and strong
 //! read-after-write consistency, as the S3, Google Cloud Storage and Azure Blob Storage backends
-//! of `object_store` do. Readers only send GET requests, so they need nothing more than read
-//! access. Writers send GET, PUT and DELETE requests. A sweep reads the manifest, lists the log's
-//! objects and deletes orphans.
+//! of `object_store` do. Readers send GET requests, writers send GET, PUT and DELETE requests,
+//! and a sweep sends GET, LIST and DELETE requests.
+//!
+//! Writers and readers read objects that don't exist yet to find the end of the log, so the store
+//! must answer them with `404 Not Found`. S3 answers `403 Access Denied` instead unless the caller
+//! may also list the bucket, so on S3 every writer and reader needs `s3:ListBucket` as well.
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]
@@ -153,6 +159,9 @@ pub struct Options {
     /// A store request that takes longer fails as unavailable and is retried under the
     /// [`RetryPolicy`]. It bounds the whole call, including retries inside the store client.
     pub request_timeout: Duration,
+    /// Appends wait while the records of appends that are not durable yet take up this many
+    /// bytes, so that a slow store holds back appenders instead of filling memory.
+    pub max_pending_bytes: usize,
 }
 
 impl Default for Options {
@@ -161,6 +170,7 @@ impl Default for Options {
             writer: WriterConfig::default(),
             reader: ReaderConfig::default(),
             request_timeout: Duration::from_secs(30),
+            max_pending_bytes: 64 << 20,
         }
     }
 }
@@ -192,7 +202,12 @@ impl Log {
         );
         loop {
             if let Some(outcome) = claim.poll_outcome() {
-                return Ok(Writer::spawn(outcome?, self.store.clone(), clock));
+                return Ok(Writer::spawn(
+                    outcome?,
+                    self.store.clone(),
+                    clock,
+                    self.options.max_pending_bytes,
+                ));
             }
             if let Some(request) = claim.poll_request() {
                 let result = self.store.execute(request.op).await;
@@ -215,8 +230,8 @@ impl Log {
     /// deleted them. Orphans are not part of the log, so they only take up storage, and late
     /// writes are rare enough that an occasional sweep keeps them in check.
     ///
-    /// A sweep lists objects, which writers and readers never do, so it needs permission to
-    /// list. It needs no claim and may run in any process, alongside the writer and readers.
+    /// A sweep needs permission to list the log's objects. It needs no claim and may run in any
+    /// process, alongside the writer and readers.
     pub async fn sweep(&self) -> Result<Swept> {
         let clock = Clock::start();
         let mut sweep = Sweep::new(self.options.writer.retry.clone());

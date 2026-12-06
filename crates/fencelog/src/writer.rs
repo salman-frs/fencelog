@@ -1,7 +1,9 @@
 use bytes::Bytes;
+use fencelog_core::format::RECORD_PREFIX_LEN;
 use fencelog_core::{IoId, IoResult, WriterEvent};
 use std::collections::VecDeque;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::clock::{Clock, sleep_until};
@@ -17,6 +19,8 @@ const COMMAND_CAPACITY: usize = 1024;
 #[derive(Debug)]
 pub struct Writer {
     commands: mpsc::Sender<Command>,
+    pending_bytes: Arc<Semaphore>,
+    max_pending_bytes: u32,
     epoch: u64,
     start_offset: u64,
 }
@@ -24,6 +28,7 @@ pub struct Writer {
 enum Command {
     Append {
         record: Bytes,
+        reserved: OwnedSemaphorePermit,
         done: oneshot::Sender<Result<u64>>,
     },
     Trim {
@@ -33,7 +38,13 @@ enum Command {
 }
 
 impl Writer {
-    pub(crate) fn spawn(core: fencelog_core::Writer, store: Store, clock: Clock) -> Writer {
+    pub(crate) fn spawn(
+        core: fencelog_core::Writer,
+        store: Store,
+        clock: Clock,
+        max_pending_bytes: usize,
+    ) -> Writer {
+        let max_pending_bytes = u32::try_from(max_pending_bytes).unwrap_or(u32::MAX).max(1);
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let epoch = core.epoch();
         let start_offset = core.durable_offset();
@@ -48,6 +59,8 @@ impl Writer {
         tokio::spawn(task.run(receiver));
         Writer {
             commands,
+            pending_bytes: Arc::new(Semaphore::new(max_pending_bytes as usize)),
+            max_pending_bytes,
             epoch,
             start_offset,
         }
@@ -67,13 +80,23 @@ impl Writer {
 
     /// Appends a record and returns its offset once it is durable.
     ///
-    /// Concurrent appends are committed together in one segment. A record whose future is
-    /// dropped may still be written. Fails with [`Error::InvalidArgument`] if the record is
-    /// larger than [`MAX_RECORD_LEN`](crate::MAX_RECORD_LEN).
+    /// Concurrent appends are committed together in one segment. An append first waits while
+    /// the appends that are not durable yet hold [`Options::max_pending_bytes`]. A record whose
+    /// future is dropped after that wait may still be written. Fails with
+    /// [`Error::InvalidArgument`] if the record is larger than [`MAX_RECORD_LEN`].
+    ///
+    /// [`Options::max_pending_bytes`]: crate::Options::max_pending_bytes
+    /// [`MAX_RECORD_LEN`]: crate::MAX_RECORD_LEN
     pub async fn append(&self, record: impl Into<Bytes>) -> Result<u64> {
         let (done, result) = oneshot::channel();
         let record = record.into();
-        self.send(Command::Append { record, done }).await?;
+        let reserved = self.reserve(&record).await;
+        self.send(Command::Append {
+            record,
+            reserved,
+            done,
+        })
+        .await?;
         result.await.unwrap_or_else(|_| Err(task_stopped()))
     }
 
@@ -88,6 +111,19 @@ impl Writer {
         result.await.unwrap_or_else(|_| Err(task_stopped()))
     }
 
+    /// Reserves the bytes `record` takes up in a segment. A record larger than the limit waits
+    /// until no other append is pending.
+    async fn reserve(&self, record: &Bytes) -> OwnedSemaphorePermit {
+        let stored_len = RECORD_PREFIX_LEN.saturating_add(record.len());
+        let bytes = u32::try_from(stored_len)
+            .unwrap_or(u32::MAX)
+            .min(self.max_pending_bytes);
+        Arc::clone(&self.pending_bytes)
+            .acquire_many_owned(bytes)
+            .await
+            .expect("the semaphore is never closed")
+    }
+
     async fn send(&self, command: Command) -> Result<()> {
         self.commands
             .send(command)
@@ -100,13 +136,20 @@ fn task_stopped() -> Error {
     Error::Unavailable("writer task stopped".into())
 }
 
+struct PendingAppend {
+    offset: u64,
+    done: oneshot::Sender<Result<u64>>,
+    /// Released once the append resolves.
+    _reserved: OwnedSemaphorePermit,
+}
+
 /// Background task that owns the protocol state machine and runs its requests concurrently.
 struct Task {
     core: fencelog_core::Writer,
     store: Store,
     clock: Clock,
     ios: JoinSet<(IoId, IoResult)>,
-    appends: VecDeque<(u64, oneshot::Sender<Result<u64>>)>,
+    appends: VecDeque<PendingAppend>,
     trims: Vec<(u64, oneshot::Sender<Result<()>>)>,
 }
 
@@ -134,8 +177,16 @@ impl Task {
     fn handle(&mut self, command: Command) {
         let now = self.clock.now();
         match command {
-            Command::Append { record, done } => match self.core.append(record, now) {
-                Ok(offset) => self.appends.push_back((offset, done)),
+            Command::Append {
+                record,
+                reserved,
+                done,
+            } => match self.core.append(record, now) {
+                Ok(offset) => self.appends.push_back(PendingAppend {
+                    offset,
+                    done,
+                    _reserved: reserved,
+                }),
                 Err(error) => drop(done.send(Err(error))),
             },
             Command::Trim { offset, done } => match self.core.trim_before(offset, now) {
@@ -154,11 +205,11 @@ impl Task {
         while let Some(event) = self.core.poll_event() {
             match event {
                 WriterEvent::Durable { next_offset } => {
-                    while let Some((offset, _)) = self.appends.front()
-                        && *offset < next_offset
+                    while let Some(append) = self.appends.front()
+                        && append.offset < next_offset
                     {
-                        let (offset, done) = self.appends.pop_front().unwrap();
-                        let _ = done.send(Ok(offset));
+                        let append = self.appends.pop_front().unwrap();
+                        let _ = append.done.send(Ok(append.offset));
                     }
                 }
                 WriterEvent::Trimmed { trim_before } => {
@@ -176,8 +227,8 @@ impl Task {
                     }
                 }
                 WriterEvent::Stopped(error) => {
-                    for (_, done) in self.appends.drain(..) {
-                        let _ = done.send(Err(error.clone()));
+                    for append in self.appends.drain(..) {
+                        let _ = append.done.send(Err(error.clone()));
                     }
                     for (_, done) in self.trims.drain(..) {
                         let _ = done.send(Err(error.clone()));

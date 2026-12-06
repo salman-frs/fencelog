@@ -5,7 +5,8 @@ use bytes::Bytes;
 use crate::counting::{Gap, Headers};
 use crate::format::{LogId, Manifest, Segment, SegmentHeader, SegmentId, WriterId};
 use crate::io::{
-    Completion, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Response, Version, unexpected,
+    Completion, ConflictRetries, IoError, IoId, IoResult, Lane, Op, Outbox, Request, Response,
+    Version, unexpected,
 };
 use crate::search::Search;
 use crate::{Error, Writer, WriterConfig};
@@ -32,6 +33,7 @@ pub struct Claim {
     window: u32,
     headers: Headers,
     lost_fence_slots: u32,
+    conflict_retries: ConflictRetries,
     outcome: Option<Result<Writer, Error>>,
 }
 
@@ -77,6 +79,17 @@ enum Step {
 struct Proposal {
     manifest: Manifest,
     body: Bytes,
+    /// `None` creates the log.
+    expected: Option<Version>,
+}
+
+impl Proposal {
+    fn put(&self) -> Op {
+        Op::PutManifest {
+            body: self.body.clone(),
+            expected: self.expected.clone(),
+        }
+    }
 }
 
 /// Where the claim fences and where the log it takes over ends.
@@ -114,6 +127,7 @@ impl Claim {
             window: 1,
             headers: Headers::default(),
             lost_fence_slots: 0,
+            conflict_retries: ConflictRetries::default(),
             outcome: None,
         };
         claim.send(Op::GetManifest);
@@ -174,6 +188,10 @@ impl Claim {
             },
             Step::CheckManifestWrite(proposal) => match result {
                 Ok(response) if response.body == proposal.body => self.find_tail(proposal.manifest),
+                Err(IoError::NotFound) if proposal.expected.is_none() => {
+                    self.resend_create(proposal.put(), now)?;
+                    Ok(Step::WriteManifest(proposal))
+                }
                 Ok(response) => {
                     // The current writer may have trimmed meanwhile. Only a newer claim wins.
                     let current = Manifest::decode(&response.body)?;
@@ -234,7 +252,11 @@ impl Claim {
                     search.observe(slot, Some(found));
                     self.continue_tail_search(manifest, search)
                 }
-                Err(IoError::NotFound) => Err(Error::Fenced),
+                Err(IoError::NotFound) => {
+                    let fence = self.fence(&manifest, tail.fence_at, &tail);
+                    self.resend_create(put_fence(fence), now)?;
+                    Ok(Step::WriteFence { manifest, tail })
+                }
                 Err(error) => Err(unexpected(error)),
             },
             Step::FenceWindow {
@@ -267,7 +289,14 @@ impl Claim {
                     }
                     Ok(self.fence_window(manifest, tail, slot.next()))
                 }
-                Err(IoError::NotFound) => Err(Error::Fenced),
+                Err(IoError::NotFound) => {
+                    self.resend_create(put_fence(self.fence(&manifest, slot, &tail)), now)?;
+                    Ok(Step::FenceWindow {
+                        manifest,
+                        tail,
+                        slot,
+                    })
+                }
                 Err(error) => Err(unexpected(error)),
             },
             Step::Confirm { manifest, tail } => match result {
@@ -312,12 +341,13 @@ impl Claim {
     }
 
     fn write_manifest(&mut self, manifest: Manifest, expected: Option<Version>) -> Step {
-        let body = manifest.encode();
-        self.send(Op::PutManifest {
-            body: body.clone(),
+        let proposal = Proposal {
+            body: manifest.encode(),
+            manifest,
             expected,
-        });
-        Step::WriteManifest(Proposal { manifest, body })
+        };
+        self.send(proposal.put());
+        Step::WriteManifest(proposal)
     }
 
     fn find_tail(&mut self, manifest: Manifest) -> Result<Step, Error> {
@@ -349,11 +379,7 @@ impl Claim {
                 })
             }
             Located::Tail(tail) => {
-                let fence = self.fence(&manifest, tail.fence_at, &tail);
-                self.send(Op::PutSegment {
-                    segment: tail.fence_at,
-                    body: encode_fence(fence),
-                });
+                self.send(put_fence(self.fence(&manifest, tail.fence_at, &tail)));
                 Ok(Step::WriteFence { manifest, tail })
             }
         }
@@ -365,11 +391,7 @@ impl Claim {
             self.send(Op::GetManifest);
             return Step::Confirm { manifest, tail };
         }
-        let fence = self.fence(&manifest, slot, &tail);
-        self.send(Op::PutSegment {
-            segment: slot,
-            body: encode_fence(fence),
-        });
+        self.send(put_fence(self.fence(&manifest, slot, &tail)));
         Step::FenceWindow {
             manifest,
             tail,
@@ -391,6 +413,13 @@ impl Claim {
 
     fn send(&mut self, op: Op) {
         self.lane.start(op, &mut self.outbox);
+    }
+
+    /// Sends a create again whose conflict found the object missing.
+    fn resend_create(&mut self, op: Op, now: Duration) -> Result<(), Error> {
+        let resend_at = self.conflict_retries.resend_at(now, &self.config.retry)?;
+        self.lane.start_at(op, resend_at);
+        Ok(())
     }
 }
 
@@ -463,12 +492,15 @@ fn present(headers: &Headers, segment: SegmentId) -> Result<&SegmentHeader, Erro
     }
 }
 
-fn encode_fence(header: SegmentHeader) -> Bytes {
-    Segment {
+fn put_fence(header: SegmentHeader) -> Op {
+    let fence = Segment {
         header,
         records: Vec::new(),
+    };
+    Op::PutSegment {
+        segment: fence.header.segment,
+        body: fence.encode(),
     }
-    .encode()
 }
 
 fn optional_header(

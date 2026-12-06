@@ -1062,3 +1062,161 @@ fn sweep_deletes_late_copies_of_collected_objects_and_keeps_fences() {
     append(&mut writer, &mut store, "r2");
     assert_eq!(read_from(&mut store, 1), records(&["r0", "r1", "r2"])[1..]);
 }
+
+/// Answers the first request that `conflicts` picks with a conflict and leaves the store as it
+/// is, as S3 answers a conditional create while a conflicting request is in flight.
+fn conflicting_once(
+    mut conflicts: impl FnMut(&Op) -> bool,
+) -> impl FnMut(&mut SimStore, &Op) -> IoResult {
+    let mut conflicted = false;
+    move |store, op| {
+        if !conflicted && conflicts(op) {
+            conflicted = true;
+            Err(IoError::Conflict)
+        } else {
+            store.apply(op)
+        }
+    }
+}
+
+/// Runs a claim to its outcome, answering each request with `respond` and following its timers.
+fn claim_answering(
+    store: &mut SimStore,
+    id: u128,
+    mut respond: impl FnMut(&mut SimStore, &Op) -> IoResult,
+) -> Result<Writer, Error> {
+    let mut claim = Claim::new(WriterId(id), LogId(id), config());
+    let mut now = NOW;
+    loop {
+        if let Some(outcome) = claim.poll_outcome() {
+            return outcome;
+        }
+        match claim.poll_request() {
+            Some(request) => {
+                let result = respond(store, &request.op);
+                claim.handle_io(request.id, result, now);
+            }
+            None => {
+                now = claim.poll_timeout().expect("a waiting claim has a timer");
+                claim.handle_timeout(now);
+            }
+        }
+    }
+}
+
+/// Appends and runs the writer until the record is durable, for a writer whose clock is past
+/// `NOW`.
+fn commit_later(writer: &mut Writer, store: &mut SimStore, data: &'static str) {
+    writer
+        .append(Bytes::from_static(data.as_bytes()), NOW)
+        .unwrap();
+    run(writer, store, NOW, NOW + OUTAGE, store_answers);
+}
+
+fn is_segment_write(op: &Op) -> bool {
+    matches!(op, Op::PutSegment { .. })
+}
+
+#[test]
+fn commit_that_conflicts_with_an_empty_slot_is_sent_again() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    writer.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    let respond = conflicting_once(is_segment_write);
+    run(&mut writer, &mut store, NOW, NOW + OUTAGE, respond);
+
+    assert_eq!(
+        events(&mut writer),
+        [WriterEvent::Durable { next_offset: 1 }]
+    );
+    assert_eq!(read_from(&mut store, 0), records(&["r0"]));
+}
+
+#[test]
+fn commit_that_keeps_conflicting_with_an_empty_slot_fails_as_unavailable() {
+    let mut store = SimStore::default();
+    let mut writer = claim(&mut store, 1);
+    writer.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    let always_conflicting = |store: &mut SimStore, op: &Op| {
+        if is_segment_write(op) {
+            Err(IoError::Conflict)
+        } else {
+            store.apply(op)
+        }
+    };
+    run(
+        &mut writer,
+        &mut store,
+        NOW,
+        NOW + OUTAGE,
+        always_conflicting,
+    );
+
+    let stopped = events(&mut writer).pop();
+    assert!(
+        matches!(stopped, Some(WriterEvent::Stopped(Error::Unavailable(_)))),
+        "{stopped:?}"
+    );
+}
+
+#[test]
+fn claim_whose_fence_conflicts_with_an_empty_slot_sends_it_again() {
+    let mut store = SimStore::default();
+    let mut first = claim(&mut store, 1);
+    append(&mut first, &mut store, "r0");
+
+    let respond = conflicting_once(is_segment_write);
+    let mut second = claim_answering(&mut store, 2, respond).expect("claim succeeded");
+    commit_later(&mut second, &mut store, "r1");
+    assert_eq!(read_from(&mut store, 0), records(&["r0", "r1"]));
+}
+
+#[test]
+fn claim_whose_window_fence_conflicts_with_an_empty_slot_sends_it_again() {
+    let mut store = SimStore::default();
+    let mut first = claim_with(&mut store, 1, pipelined(2));
+    append(&mut first, &mut store, "r0");
+
+    let mut fences = 0;
+    let second_fence = move |op: &Op| {
+        fences += usize::from(is_segment_write(op));
+        fences == 2
+    };
+    let respond = conflicting_once(second_fence);
+    let mut second = claim_answering(&mut store, 2, respond).expect("claim succeeded");
+    commit_later(&mut second, &mut store, "r1");
+    assert_eq!(read_from(&mut store, 0), records(&["r0", "r1"]));
+}
+
+#[test]
+fn claim_whose_log_creation_conflicts_with_a_missing_manifest_creates_it_again() {
+    let mut store = SimStore::default();
+    let creates_log = |op: &Op| matches!(op, Op::PutManifest { expected: None, .. });
+    let mut writer =
+        claim_answering(&mut store, 1, conflicting_once(creates_log)).expect("claim succeeded");
+    commit_later(&mut writer, &mut store, "r0");
+    assert_eq!(read_from(&mut store, 0), records(&["r0"]));
+}
+
+#[test]
+fn compaction_whose_chunk_conflicts_with_a_missing_chunk_starts_over() {
+    let mut store = SimStore::default();
+    let mut writer = claim_with(&mut store, 1, compacting(2));
+    writer.append(Bytes::from_static(b"r0"), NOW).unwrap();
+    writer.append(Bytes::from_static(b"r1"), NOW).unwrap();
+    let is_chunk_write = |op: &Op| matches!(op, Op::PutChunk { .. });
+    run(
+        &mut writer,
+        &mut store,
+        NOW,
+        NOW + OUTAGE,
+        conflicting_once(is_chunk_write),
+    );
+
+    let stopped = events(&mut writer)
+        .into_iter()
+        .find(|event| matches!(event, WriterEvent::Stopped(_)));
+    assert_eq!(stopped, None);
+    assert!(chunk_exists(&mut store, 1));
+    assert_eq!(read_from(&mut store, 0), records(&["r0", "r1"]));
+}
