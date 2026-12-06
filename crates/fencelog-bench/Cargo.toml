@@ -1,6 +1,6 @@
 [package]
 name = "fencelog-bench"
-description = "Append benchmark for Fencelog."
+description = "Append and read benchmark for Fencelog."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,11 +12,11 @@ publish = false
 workspace = true
 
 [dependencies]
-async-trait = "0.1.92"
-bytes = "1.12"
-clap = { version = "4.6", features = ["derive", "env"] }
-fencelog = { version = "0.4.0", path = "../fencelog" }
-futures = "0.3"
-object_store = { version = "0.14", default-features = false, features = ["aws", "azure", "gcp"] }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
-url = "2.5"
+async-trait.workspace = true
+bytes.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+fencelog.workspace = true
+futures.workspace = true
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+url.workspace = true

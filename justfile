@@ -1,6 +1,6 @@
 default: check
 
-check: fmt-check lint test deny
+check: fmt-check lint test doc deny
 
 fmt:
     cargo fmt --all
@@ -14,6 +14,10 @@ lint:
 test:
     cargo nextest run --workspace --locked --no-tests=pass
     cargo test --workspace --doc --locked
+
+# Fails on broken intra-doc links, which rustdoc only warns about.
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
 deny:
     cargo deny --locked check

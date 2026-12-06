@@ -30,11 +30,12 @@ pub enum WriterEvent {
 /// The owner of a log, created by a successful [`crate::Claim`].
 ///
 /// Appends are grouped into batches, and each batch is committed by creating the next segment.
-/// Up to [`WriterConfig::pipeline_depth`] segment writes are in flight at once, and appends that
-/// arrive meanwhile are split into segments of at most [`WriterConfig::max_batch_bytes`]. A
-/// segment is acknowledged once it and every segment before it are stored. If a write finds its
-/// slot taken by the fence of a claim that lost to this writer, every later write in flight is
-/// void: the writer waits for all of them to finish and writes their batches again after them.
+/// Up to [`WriterConfig::pipeline_depth`](WriterConfig#structfield.pipeline_depth) segment
+/// writes are in flight at once, and appends that arrive meanwhile are split into segments of at
+/// most [`WriterConfig::max_batch_bytes`]. A segment is acknowledged once it and every segment
+/// before it are stored. If a write finds its slot taken by the fence of a claim that lost to this
+/// writer, every later write in flight is void: the writer waits for all of them to finish and
+/// writes their batches again after them.
 ///
 /// Trims, compaction and deletions run on a separate lane so they never delay commits. Only
 /// [`Error::Fenced`] and [`Error::Corrupt`] from that lane stop the writer. After any other

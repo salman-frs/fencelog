@@ -18,6 +18,7 @@ const COMMAND_CAPACITY: usize = 1024;
 pub struct Writer {
     commands: mpsc::Sender<Command>,
     epoch: u64,
+    start_offset: u64,
 }
 
 enum Command {
@@ -35,6 +36,7 @@ impl Writer {
     pub(crate) fn spawn(core: fencelog_core::Writer, store: Store, clock: Clock) -> Writer {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let epoch = core.epoch();
+        let start_offset = core.durable_offset();
         let task = Task {
             core,
             store,
@@ -44,12 +46,23 @@ impl Writer {
             trims: Vec::new(),
         };
         tokio::spawn(task.run(receiver));
-        Writer { commands, epoch }
+        Writer {
+            commands,
+            epoch,
+            start_offset,
+        }
     }
 
     /// Epoch of this writer's claim. Newer claims have higher epochs.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Offset of this writer's first append. Every record below it was committed before the claim,
+    /// and earlier writers can't add to the log anymore, so a process that rebuilds its state from
+    /// the log has seen everything once it has read up to here.
+    pub fn start_offset(&self) -> u64 {
+        self.start_offset
     }
 
     /// Appends a record and returns its offset once it is durable.

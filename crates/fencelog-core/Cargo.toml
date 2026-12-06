@@ -8,11 +8,11 @@ license.workspace = true
 repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
-categories.workspace = true
+categories = ["database-implementations"]
 
 [lints]
 workspace = true
 
 [dependencies]
-bytes = "1.12"
-crc32c = "0.6"
+bytes.workspace = true
+crc32c.workspace = true
