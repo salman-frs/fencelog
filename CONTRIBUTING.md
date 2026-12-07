@@ -61,4 +61,4 @@ CI doesn't test GCS because it has no usable emulator. [fake-gcs-server](https:/
 
 ## Releasing
 
-The version in `bindings/node/package.json` must match the workspace version in `Cargo.toml`, and CI checks that. Publishing a GitHub release runs the [Release bindings](.github/workflows/release-bindings.yml) workflow. It builds wheels and addons for Linux and macOS and publishes them to PyPI, through a trusted publisher on the `pypi` environment, and to npm, with the `NPM_TOKEN` secret. If publishing fails, fix the workflow and start it by hand from the Actions tab. It skips files that are already on PyPI.
+The version in `bindings/node/package.json` must match the workspace version in `Cargo.toml`, and CI checks that. Publishing a GitHub release runs the [Release bindings](.github/workflows/release-bindings.yml) workflow. It builds wheels and addons for Linux and macOS and publishes them to PyPI, through a trusted publisher on the `pypi` environment, and to npm, through a trusted publisher on each package. If publishing fails, fix the workflow and start it by hand from the Actions tab. It skips files that are already on PyPI.

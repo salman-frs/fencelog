@@ -101,6 +101,7 @@ jobs:
             bindings/node/binding.d.ts
 
   # Publishes one package per platform with the addon, and the fencelog package that loads it.
+  # npm trusts this workflow through a trusted publisher on each package.
   node-publish:
     needs: node-build
     runs-on: ubuntu-latest
@@ -110,9 +111,7 @@ jobs:
       run:
         working-directory: bindings/node
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       NPM_CONFIG_ACCESS: public
-      NPM_CONFIG_PROVENANCE: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
