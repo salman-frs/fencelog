@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["bindings/*", "crates/*"]
 
 [workspace.package]
 version = "0.5.0"
@@ -22,7 +22,12 @@ fencelog-core = { version = "0.5.0", path = "crates/fencelog-core" }
 futures = "0.3"
 futures-core = "0.3"
 getrandom = "0.4"
+napi = { version = "3.16", default-features = false }
+napi-build = "2.7"
+napi-derive = "3.7"
 object_store = { version = "0.14", default-features = false }
+pyo3 = "0.30"
+pyo3-async-runtimes = "0.30"
 tokio = "1.54"
 url = "2.5"
 

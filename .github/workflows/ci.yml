@@ -55,3 +55,23 @@ jobs:
           tool: just
       - run: just sim 10000
 
+
+  bindings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - uses: astral-sh/setup-uv@v10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: package.json has the crate version
+        run: |
+          crate=$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "fencelog") | .version')
+          test "$(jq -r .version bindings/node/package.json)" = "$crate"
+      - run: just python
+      - run: just node
