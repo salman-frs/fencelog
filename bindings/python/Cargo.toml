@@ -1,0 +1,28 @@
+[package]
+name = "fencelog-python"
+description = "Python bindings for Fencelog."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "_fencelog"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+fencelog.workspace = true
+futures.workspace = true
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+pyo3 = { workspace = true, features = ["abi3-py311"] }
+pyo3-async-runtimes = { workspace = true, features = ["tokio-runtime"] }
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true

@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fencelog"
+description = "Append-only logs in an object storage bucket, with one fenced writer and any number of readers."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+keywords = ["log", "wal", "write-ahead-log", "object-storage", "s3"]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/salman-frs/fencelog"
+
+[dependency-groups]
+dev = ["maturin>=1.16,<2", "mypy>=1.19"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "fencelog._fencelog"
+
+[tool.uv]
+package = false

@@ -26,6 +26,17 @@ deny:
 sim seeds="100000" first="0":
     FENCELOG_SIM_SEEDS={{seeds}} FENCELOG_SIM_FIRST_SEED={{first}} cargo test --release --locked -p fencelog-sim --test simulation -- --nocapture
 
+# Builds the Python binding into bindings/python/.venv, then checks its stubs and runs its tests.
+python:
+    cd bindings/python && uv run maturin develop --uv
+    cd bindings/python && uv run python -m mypy.stubtest fencelog
+    cd bindings/python && uv run mypy --strict python tests
+    cd bindings/python && uv run python -m unittest discover -s tests
+
+# Builds the Node.js binding, then type-checks and runs its tests.
+node:
+    cd bindings/node && npm ci && npm run build:debug && npm test
+
 quint_version := "0.35.0"
 quint := "npx --yes @informalsystems/quint@" + quint_version
 spec_configs := "writers readers claims compaction compactedReads seeks compactedSeeks pipelinedReads pipelinedCompaction"

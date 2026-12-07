@@ -41,6 +41,22 @@ async fn main() -> fencelog::Result<()> {
 
 To use a real bucket, swap `InMemory` for `AmazonS3`, `GoogleCloudStorage` or `MicrosoftAzure` from the [`object_store`](https://docs.rs/object_store) crate, with its `aws`, `gcp` or `azure` feature enabled. The [crate documentation](https://docs.rs/fencelog) covers error handling, rebuilding state after a restart, trimming and store permissions.
 
+### Python and Node.js
+
+The same library is available for [Python](bindings/python) with asyncio and for [Node.js](bindings/node) with TypeScript types. They run the Rust code, so they give the same guarantees, and logs written from one language can be read from another.
+
+```sh
+pip install fencelog
+npm install fencelog
+```
+
+```python
+store = fencelog.Store("s3://my-bucket/logs")
+log = fencelog.Log(store, "orders")
+writer = await log.writer()
+offset = await writer.append(b"first order")
+```
+
 ## Guarantees
 
 1. Once `append` returns an offset, the record stays at that offset until you trim the log.
@@ -76,6 +92,8 @@ A write that times out can still land after the writer has deleted the object it
 | [fencelog-core](crates/fencelog-core) | The protocol as state machines that do no IO |
 | [fencelog-sim](crates/fencelog-sim) | The deterministic simulator |
 | [fencelog-bench](crates/fencelog-bench) | A benchmark for appends and reads against any store |
+| [bindings/python](bindings/python) | The `fencelog` package for Python |
+| [bindings/node](bindings/node) | The `fencelog` package for Node.js |
 
 ## License
 

@@ -1,0 +1,30 @@
+[package]
+name = "fencelog-node"
+description = "Node.js bindings for Fencelog."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+# Deny instead of the workspace's forbid, which rejects the allow that napi's macros emit.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+fencelog.workspace = true
+futures.workspace = true
+napi = { workspace = true, features = ["napi8", "tokio_rt"] }
+napi-derive.workspace = true
+object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true

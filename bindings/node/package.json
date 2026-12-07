@@ -1,0 +1,53 @@
+{
+  "name": "fencelog",
+  "version": "0.5.0",
+  "description": "Append-only logs in an object storage bucket, with one fenced writer and any number of readers.",
+  "keywords": [
+    "log",
+    "wal",
+    "write-ahead-log",
+    "object-storage",
+    "s3"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/salman-frs/fencelog.git",
+    "directory": "bindings/node"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "binding.js",
+    "binding.d.ts"
+  ],
+  "engines": {
+    "node": ">= 22.12"
+  },
+  "napi": {
+    "binaryName": "fencelog",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-gnu"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release --esm --js binding.js --dts binding.d.ts",
+    "build:debug": "napi build --platform --esm --js binding.js --dts binding.d.ts",
+    "test": "tsc && node --test"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1",
+    "@types/node": "^24.19.4",
+    "typescript": "^5.9.3"
+  }
+}
