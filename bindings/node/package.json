@@ -1,6 +1,6 @@
 {
   "name": "fencelog",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Append-only logs in an object storage bucket, with one fenced writer and any number of readers.",
   "keywords": [
     "log",
